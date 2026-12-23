@@ -36,25 +36,64 @@ spec:
 {{ .Files.Get "scripts/restore.sh" | indent 10 }}
 ---
 apiVersion: dataprotection.kubeblocks.io/v1alpha1
+kind: ActionSet
+metadata:
+  name: kubenice-mariadb-binlog-{{ .Chart.Version }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  backupType: Continuous
+  backup:
+    backupData:
+      image: {{ .Values.image }}:$(IMAGE_TAG)
+      runOnTargetPodNode: false
+      syncProgress:
+        enabled: true
+        intervalSeconds: 5
+      command:
+        - bash
+        - -c
+        - |
+{{ .Files.Get "scripts/binlog-archive.sh" | indent 10 }}
+  restore:
+    baseBackupRequired: true
+    postReady:
+      - job:
+          image: {{ .Values.image }}:$(IMAGE_TAG)
+          runOnTargetPodNode: false
+          command:
+            - bash
+            - -c
+            - |
+{{ .Files.Get "scripts/binlog-replay.sh" | indent 14 }}
+{{- range $galera := list false true }}
+{{- with $ }}
+---
+apiVersion: dataprotection.kubeblocks.io/v1alpha1
 kind: BackupPolicyTemplate
 metadata:
-  name: kubenice-mariadb-bpt-{{ .Chart.Version }}
+  name: kubenice-mariadb-{{ if $galera }}galera-{{ end }}bpt-{{ .Chart.Version }}
   annotations:
     helm.sh/resource-policy: keep
 spec:
   serviceKind: mariadb
   # The exact definition: with a pattern, the templates of two chart versions would claim the same databases.
   compDefs:
-    - kubenice-mariadb-{{ .Chart.Version }}
+    - kubenice-mariadb-{{ if $galera }}galera-{{ end }}{{ .Chart.Version }}
   target:
+    {{- if $galera }}
+    role: secondary
+    fallbackRole: primary
+    {{- else }}
     # Required by the CRD; the component has no roles.
     role: ""
+    {{- end }}
     account: root
   backupMethods:
     - name: mariadb-backup
       snapshotVolumes: false
       actionSetName: kubenice-mariadb-backup-{{ .Chart.Version }}
-      env:
+      env: &env
         - name: IMAGE_TAG
           valueFrom:
             versionMapping:
@@ -67,8 +106,20 @@ spec:
         volumeMounts:
           - name: data
             mountPath: /var/lib/mysql
+    # For a restore to a point in time. It reads the binary logs from the server, so it needs no volume.
+    - name: archive-binlog
+      snapshotVolumes: false
+      actionSetName: kubenice-mariadb-binlog-{{ .Chart.Version }}
+      env: *env
   schedules:
     - backupMethod: mariadb-backup
       enabled: false
       cronExpression: "0 18 * * *"
       retentionPeriod: 7d
+    # Every minute. A day longer than the backups, so that the oldest one can be brought forward too.
+    - backupMethod: archive-binlog
+      enabled: false
+      cronExpression: "* * * * *"
+      retentionPeriod: 8d
+{{- end }}
+{{- end }}

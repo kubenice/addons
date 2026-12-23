@@ -8,6 +8,7 @@ spec:
   compatibilityRules:
     - compDefs:
         - ^kubenice-mariadb-\d
+        - ^kubenice-mariadb-galera-\d
       releases:
         {{- range .Values.versions }}
         - {{ . | quote }}
@@ -19,4 +20,6 @@ spec:
       images:
         mariadb: {{ $.Values.image }}:{{ . }}
         exporter: {{ $.Values.exporterImage }}
+        roleProbe: {{ $.Values.image }}:{{ . }}
+        switchover: {{ $.Values.image }}:{{ . }}
     {{- end }}

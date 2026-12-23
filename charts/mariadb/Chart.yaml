@@ -1,6 +1,6 @@
 apiVersion: v2
 name: kubenice-mariadb
-version: 1.1.1
+version: 1.2.0
 appVersion: "11.8.10"
 description: MariaDB for KubeBlocks, with the official image.
 home: https://github.com/kubenice/addons
