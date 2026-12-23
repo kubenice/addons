@@ -12,7 +12,7 @@ An addon is a chart in `charts/<engine>` and a live test in `test/<engine>.sh`. 
 
    ```sh
    hack/check.sh <engine>   # seconds, no cluster
-   test/e2e.sh <engine>     # five to fifteen minutes, in a throwaway k3d cluster
+   test/e2e.sh <engine>     # ten to twenty minutes, in a throwaway k3d cluster
    ```
 
    You need docker with buildx, helm, k3d, jq and [yq](https://github.com/mikefarah/yq). The scripts also look for tools in `bin/`, which git ignores.
@@ -31,16 +31,27 @@ An addon is ready for [KubeNice](https://github.com/kubenice/kubenice) when CI h
 | Give it more storage | A volume named `data` |
 | Change parameters | A ParametersDefinition with a schema, a ParamConfigRenderer, and `externalManaged: true` on the configuration |
 | Back up, by hand or on a schedule, and restore | An ActionSet, and a BackupPolicyTemplate with the method, an entry under `schedules` and the tool's image for every version |
+| Restore to a point in time | A second method in the BackupPolicyTemplate, whose ActionSet is of the type `Continuous` and replays the logs in `postReady`. The method needs `targetVolumes` although it only reads from the server |
 | Upgrade | A server that upgrades its own data when it starts, or does so in its start script |
+| Encrypt connections | `tls` in the ComponentDefinition, and a configuration that turns it on when `TLS_ENABLED` is `true` |
+| Run several servers and switch between them | A topology with a ComponentDefinition of its own: `roles`, a `roleProbe` that prints the role, a `switchover` action, and `roleSelector` in the service |
 | See charts and alerts | An exporter that listens on a named port |
+
+An engine that can't do one of these leaves out that row; say so in the pull request.
 
 Backup and restore scripts must not print a password, not even when they fail.
 
 The server has to stop when it is told to, even while it is starting. A start script that is process 1 loses the signal, and the pod then hangs until its grace period is over. See `preStop` in `charts/mariadb`.
 
+A database of several servers has to come back by itself after a power cut on all of them, with the newest data. `scripts/galera-start.sh` in `charts/mariadb` shows how the servers agree on who starts first.
+
 ### The live test
 
 `test/e2e.sh` goes through that table on a real cluster. It also starts a database on the chart that was published before, updates the chart, and checks that the database keeps running, can still be backed up and moves to the new chart when someone upgrades it. A new addon has no earlier chart, so it is updated from itself without its newest version.
+
+A topology with several servers gets checks of its own. They write numbers the whole time while the primary changes and gets lost, servers are added, removed, restarted and rebuilt, all of them lose power, and the database is upgraded. Each step has a limit for how long writes may stop, and in the end every number the database confirmed has to be there.
+
+CI runs the two halves at the same time. To run one of them, add `single` or `cluster` to the command.
 
 `test/<engine>.sh` tells it how to talk to the engine:
 
@@ -49,14 +60,32 @@ The server has to stop when it is told to, even while it is starting. A start sc
 | `topology`, `component` | The topology to create and its component. `component` is the name of the addon unless you set it |
 | `backup` | The backup method |
 | `param`, `param_value` | A parameter to change, and a value that isn't its default |
-| `put DATABASE` | Writes the value 42 |
+| `client_image` | The image with the engine's client, for the pod that sends the queries |
+| `put DATABASE` | Writes the value 42, and makes an empty place for numbers |
 | `get DATABASE [HOST PORT]` | Prints that value, read through the Service or from the given address |
 | `version_of DATABASE` | Prints the version the server reports |
 | `param_now DATABASE` | Prints the parameter's value on the server |
 | `check DATABASE` | Checks only this engine needs, such as the metrics that KubeNice draws |
 | `scaled DATABASE` | Checks what has to follow a change of memory from 512 MiB to 1 GiB |
 
-The shared checks run one instance. If the engine has replicas, use `check` to scale out and in, to stop the primary and see another instance take over, and to back up from a replica.
+For restores to a point in time, set `log_backup` to the backup method that copies the logs, and add:
+
+| Name | What it is |
+| --- | --- |
+| `put_more DATABASE` | Adds the value 43, and whatever a replay could miss or do twice, such as a user, a view and a trigger |
+| `get_more DATABASE` | Prints 43 when all of that is there, once |
+| `drop DATABASE` | Deletes the data |
+
+For several servers, set `cluster_topology` to that topology and add:
+
+| Name | What it is |
+| --- | --- |
+| `cluster_replicas`, `cluster_change` | How many servers to start with, and how many to add and remove. They are 3 and 2 unless you set them |
+| `write DATABASE NUMBER` | Writes a number, and fails when the server doesn't confirm it |
+| `written DATABASE` | Prints all numbers |
+| `tls DATABASE` | Connects with nothing but the database's certificate authority |
+
+KubeBlocks calls a restored database `Running` before its logs are replayed. The checks wait for the annotation `kubeblocks.io/restore-done` on the Component, and so should yours.
 
 ## Images
 
