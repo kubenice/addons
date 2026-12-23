@@ -1,0 +1,22 @@
+apiVersion: apps.kubeblocks.io/v1
+kind: ComponentVersion
+metadata:
+  name: kubenice-mariadb
+  annotations:
+    kubeblocks.io/crd-api-version: apps.kubeblocks.io/v1
+spec:
+  compatibilityRules:
+    - compDefs:
+        - ^kubenice-mariadb-\d
+      releases:
+        {{- range .Values.versions }}
+        - {{ . | quote }}
+        {{- end }}
+  releases:
+    {{- range .Values.versions }}
+    - name: {{ . | quote }}
+      serviceVersion: {{ . | quote }}
+      images:
+        mariadb: {{ $.Values.image }}:{{ . }}
+        exporter: {{ $.Values.exporterImage }}
+    {{- end }}

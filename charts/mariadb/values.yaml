@@ -1,0 +1,8 @@
+# Docker's official MariaDB image, from AWS.
+image: public.ecr.aws/docker/library/mariadb
+exporterImage: quay.io/prometheus/mysqld-exporter:v0.21.0
+# Newest first. The releases and the backup tool's image both come from this list.
+versions:
+  - "11.8.10"
+  - "11.4.14"
+  - "10.11.20"

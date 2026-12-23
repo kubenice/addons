@@ -1,0 +1,13 @@
+apiVersion: apps.kubeblocks.io/v1
+kind: ClusterDefinition
+metadata:
+  name: kubenice-mariadb
+  annotations:
+    kubeblocks.io/crd-api-version: apps.kubeblocks.io/v1
+spec:
+  topologies:
+    - name: standalone
+      default: true
+      components:
+        - name: mariadb
+          compDef: ^kubenice-mariadb-\d

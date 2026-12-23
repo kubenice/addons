@@ -1,0 +1,109 @@
+apiVersion: apps.kubeblocks.io/v1
+kind: ComponentDefinition
+metadata:
+  name: kubenice-mariadb-{{ .Chart.Version }}
+  annotations:
+    kubeblocks.io/crd-api-version: apps.kubeblocks.io/v1
+    helm.sh/resource-policy: keep
+spec:
+  provider: kubenice
+  description: MariaDB server, single instance.
+  serviceKind: mariadb
+  serviceVersion: {{ first .Values.versions | quote }}
+  replicasLimit:
+    minReplicas: 1
+    maxReplicas: 1
+  systemAccounts:
+    - name: root
+      initAccount: true
+      passwordGenerationPolicy:
+        length: 16
+        numDigits: 4
+        numSymbols: 0
+        letterCase: MixedCases
+  vars:
+    - name: MARIADB_ROOT_PASSWORD
+      valueFrom:
+        credentialVarRef:
+          name: root
+          optional: false
+          password: Required
+  services:
+    - name: default
+      spec:
+        ports:
+          - name: mysql
+            port: 3306
+            targetPort: mysql
+  volumes:
+    - name: data
+      needSnapshot: true
+  configs:
+    - name: config
+      template: kubenice-mariadb-config-{{ .Chart.Version }}
+      namespace: {{ .Release.Namespace }}
+      volumeName: config
+      externalManaged: true
+  exporter:
+    containerName: exporter
+    scrapePath: /metrics
+    scrapePort: http-metrics
+  runtime:
+    enableServiceLinks: false
+    # InnoDB writes its dirty pages before it stops.
+    terminationGracePeriodSeconds: 600
+    # 999 is mysql in the image.
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 999
+      runAsGroup: 999
+      fsGroup: 999
+      fsGroupChangePolicy: OnRootMismatch
+    containers:
+      # Stays first: backup jobs take their port and environment from the first container.
+      - name: mariadb
+        imagePullPolicy: IfNotPresent
+        env:
+          # The entrypoint first dumps the system tables, under 1 MB, to the data directory.
+          - name: MARIADB_AUTO_UPGRADE
+            value: "1"
+          # Lets the probes in over the socket without a password; the account has no privileges.
+          - name: MARIADB_MYSQL_LOCALHOST_USER
+            value: "1"
+        ports:
+          - name: mysql
+            containerPort: 3306
+        volumeMounts:
+          - name: data
+            mountPath: /var/lib/mysql
+          - name: config
+            mountPath: /etc/mysql/conf.d
+        # Passes only once the server listens on TCP, which the entrypoint's temporary server does not.
+        # Up to an hour: a restart in the middle of the first start would leave a half-made data directory.
+        startupProbe:
+          exec:
+            command: ["healthcheck.sh", "--datadir=/var/lib/mysql/data", "--connect"]
+          periodSeconds: 5
+          timeoutSeconds: 5
+          failureThreshold: 720
+        # ping also succeeds when the server refuses the login, such as at max_connections.
+        readinessProbe:
+          exec:
+            command: ["mariadb-admin", "--protocol=socket", "--skip-ssl", "ping"]
+          periodSeconds: 5
+          timeoutSeconds: 5
+        livenessProbe:
+          exec:
+            command: ["mariadb-admin", "--protocol=socket", "--skip-ssl", "ping"]
+          periodSeconds: 10
+          timeoutSeconds: 10
+          failureThreshold: 6
+      - name: exporter
+        imagePullPolicy: IfNotPresent
+        args: ["--mysqld.address=127.0.0.1:3306", "--mysqld.username=root"]
+        env:
+          - name: MYSQLD_EXPORTER_PASSWORD
+            value: $(MARIADB_ROOT_PASSWORD)
+        ports:
+          - name: http-metrics
+            containerPort: 9104

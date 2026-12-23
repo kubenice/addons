@@ -1,0 +1,74 @@
+apiVersion: dataprotection.kubeblocks.io/v1alpha1
+kind: ActionSet
+metadata:
+  name: kubenice-mariadb-backup-{{ .Chart.Version }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  backupType: Full
+  # IMAGE_TAG has no default here: without a mapping the job must fail, not run another version's tool.
+  env:
+    - name: DATA_DIR
+      value: /var/lib/mysql/data
+  backup:
+    backupData:
+      image: {{ .Values.image }}:$(IMAGE_TAG)
+      runOnTargetPodNode: true
+      onError: Fail
+      syncProgress:
+        enabled: true
+        intervalSeconds: 5
+      command:
+        - bash
+        - -c
+        - |
+{{ .Files.Get "scripts/backup.sh" | indent 10 }}
+  restore:
+    baseBackupRequired: true
+    prepareData:
+      image: {{ .Values.image }}:$(IMAGE_TAG)
+      runOnTargetPodNode: false
+      onError: Fail
+      command:
+        - bash
+        - -c
+        - |
+{{ .Files.Get "scripts/restore.sh" | indent 10 }}
+---
+apiVersion: dataprotection.kubeblocks.io/v1alpha1
+kind: BackupPolicyTemplate
+metadata:
+  name: kubenice-mariadb-bpt-{{ .Chart.Version }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  serviceKind: mariadb
+  # The exact definition: with a pattern, the templates of two chart versions would claim the same databases.
+  compDefs:
+    - kubenice-mariadb-{{ .Chart.Version }}
+  target:
+    # Required by the CRD; the component has no roles.
+    role: ""
+    account: root
+  backupMethods:
+    - name: mariadb-backup
+      snapshotVolumes: false
+      actionSetName: kubenice-mariadb-backup-{{ .Chart.Version }}
+      env:
+        - name: IMAGE_TAG
+          valueFrom:
+            versionMapping:
+              {{- range .Values.versions }}
+              - serviceVersions:
+                  - {{ . | quote }}
+                mappedValue: {{ . | quote }}
+              {{- end }}
+      targetVolumes:
+        volumeMounts:
+          - name: data
+            mountPath: /var/lib/mysql
+  schedules:
+    - backupMethod: mariadb-backup
+      enabled: false
+      cronExpression: "0 18 * * *"
+      retentionPeriod: 7d

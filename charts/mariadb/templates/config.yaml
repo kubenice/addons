@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: kubenice-mariadb-config-{{ .Chart.Version }}
+  namespace: {{ .Release.Namespace }}
+  annotations:
+    helm.sh/resource-policy: keep
+data:
+  my.cnf: |
+{{ .Files.Get "config/my.cnf.tpl" | indent 4 }}

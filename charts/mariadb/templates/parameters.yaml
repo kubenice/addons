@@ -1,0 +1,40 @@
+{{- $schema := .Files.Get "config/parameters.cue" }}
+apiVersion: parameters.kubeblocks.io/v1alpha1
+kind: ParametersDefinition
+metadata:
+  name: kubenice-mariadb-pd-{{ .Chart.Version }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  fileName: my.cnf
+  parametersSchema:
+    topLevelKey: MariaDBParameter
+    # KubeBlocks fills in schemaInJSON from this.
+    cue: |
+{{ $schema | indent 6 }}
+  # Every parameter of the schema: a change restarts the server.
+  staticParameters:
+    {{- range regexFindAll "(?m)^\\t[a-z_]+\\?:" $schema -1 }}
+    - {{ trim . | trimSuffix "?:" }}
+    {{- end }}
+---
+apiVersion: parameters.kubeblocks.io/v1alpha1
+kind: ParamConfigRenderer
+metadata:
+  name: kubenice-mariadb-pcr-{{ .Chart.Version }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  # KubeBlocks looks this up by exact name, not as a pattern.
+  componentDef: kubenice-mariadb-{{ .Chart.Version }}
+  parametersDefs:
+    - kubenice-mariadb-pd-{{ .Chart.Version }}
+  configs:
+    - name: my.cnf
+      templateName: config
+      fileFormatConfig:
+        format: ini
+        iniConfig:
+          sectionName: mysqld
+      reRenderResourceTypes:
+        - vscale
