@@ -33,6 +33,8 @@ for addon in "$@"; do
     def images: [.. | .image? // empty | strings] | unique;
     ([.[] | select(.kind == "ComponentVersion") | .spec.releases[].images[]]) as $served
     | ([.[] | select(.kind == "BackupPolicyTemplate") | .. | .mappedValue? // empty]) as $tags
+    | ([.[] | select(.kind == "BackupPolicyTemplate") | .. | .serviceVersions? // empty | .[]]) as $mapped
+    | ([.[] | select(.kind == "ComponentDefinition") | .metadata.name]) as $definitions
     | (.[]
       | (.kind + " " + .metadata.name) as $id
       | (.kind == "ClusterDefinition" or .kind == "ComponentVersion") as $shared
@@ -42,6 +44,10 @@ for addon in "$@"; do
         (select(($shared or $versioned) | not) | "\($id): the name must end with -\($version), or an update changes it under running databases"),
         (select($versioned and .metadata.annotations["helm.sh/resource-policy"] != "keep") | "\($id): no annotation helm.sh/resource-policy: keep, so an update deletes it under running databases"),
         (select((.apiVersion | startswith("apps.kubeblocks.io/")) and .metadata.annotations["kubeblocks.io/crd-api-version"] != .apiVersion) | "\($id): KubeBlocks ignores it without the annotation kubeblocks.io/crd-api-version"),
+        (select($versioned) | .spec | (.compDefs[]?, .componentDef?) | strings
+          | select(. as $def | $definitions | index($def) | not) | "\($id): is for \(.), want the name of a ComponentDefinition in this chart, or it also changes databases of other chart versions"),
+        (select(.kind == "ComponentVersion" and ($mapped | length > 0)) | .spec.releases[].serviceVersion
+          | select(. as $v | $mapped | index($v) | not) | "\($id): no backup method maps \(.), so its backups fail"),
         (select(.kind == "ActionSet") | images[] as $image | $tags[] as $tag
           | ($image | gsub("\\$\\(IMAGE_TAG\\)"; $tag)) as $job
           | select($served | index($job) | not) | "\($id): a job runs \($job), which no release has")),
@@ -64,6 +70,13 @@ for addon in "$@"; do
     done
   done
 
+  last="$(hack/published.sh "$name" | tail -n 1)"
+  if [[ -n "$last" ]]; then
+    helm pull "oci://ghcr.io/kubenice/charts/$name" --version "$last" --untar --untardir "$work/$addon-last" >/dev/null 2>&1
+    for gone in $(yq '.versions[]' "$work/$addon-last/$name/values.yaml"); do
+      [[ " $(yq '.versions | join(" ")' "$chart/values.yaml") " == *" $gone "* ]] || fail "version $gone is in $last but not here, which breaks the databases that run it"
+    done
+  fi
   case "$(hack/published.sh "$name" "$version")" in
     404) echo "  $version is not published yet" ;;
     200)

@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
-# Live check of one addon in a throwaway k3d cluster with KubeBlocks and an S3 server for the backups.
+# Checks one addon in a throwaway k3d cluster with KubeBlocks and an S3 server for the backups. The checks
+# here are what KubeNice does to a database of any engine; test/<addon>.sh says how to talk to this one.
 #
-#   test/e2e.sh mariadb          runs test/mariadb.sh
+#   test/e2e.sh mariadb
 #   HOLD=1 test/e2e.sh mariadb   on a failure, keep the cluster until interrupted
 #
-# Needs docker, k3d, helm, yq and curl, and about 3 GB of memory.
+# Needs docker, k3d, helm, jq, yq and curl, and about 3 GB of memory.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 export PATH="$PWD/bin:$PATH"
@@ -60,34 +61,79 @@ wait_for() {
 status() { kubectl -n lab get "$1" "$2" -o 'jsonpath={.status.phase}'; }
 running() { wait_for 420 Running status clusters.apps.kubeblocks.io "$1"; }
 
-# operate DATABASE NAME SPEC runs an OpsRequest, whose spec is given as JSON, and waits for the database.
-operate() {
-  kubectl apply -f - >/dev/null <<JSON
-{"apiVersion": "operations.kubeblocks.io/v1alpha1", "kind": "OpsRequest", "metadata": {"name": "$2", "namespace": "lab"}, "spec": $3}
-JSON
-  wait_for 420 Succeed status opsrequests "$2"
+# create DATABASE VERSION creates a database small enough for the one node.
+create() {
+  kubectl apply -f - >/dev/null <<YAML
+apiVersion: apps.kubeblocks.io/v1
+kind: Cluster
+metadata: {name: $1, namespace: lab}
+spec:
+  clusterDef: $release
+  topology: $topology
+  terminationPolicy: WipeOut
+  componentSpecs:
+    - name: $component
+      serviceVersion: "$2"
+      replicas: 1
+      resources:
+        requests: {cpu: 50m, memory: 256Mi}
+        limits: {cpu: 500m, memory: 512Mi}
+      volumeClaimTemplates:
+        - name: data
+          spec: {storageClassName: expandable, accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Gi}}}
+YAML
   running "$1"
 }
 
-# back_up DATABASE COMPONENT METHOD NAME
+# operate DATABASE NAME SPEC runs an OpsRequest and waits for the database. SPEC is the JSON of the spec
+# without the name of the database.
+operate() {
+  jq -n --arg database "$1" --arg name "$1-$2" --argjson spec "$3" '{apiVersion: "operations.kubeblocks.io/v1alpha1", kind: "OpsRequest",
+    metadata: {name: $name, namespace: "lab"}, spec: ({clusterName: $database} + $spec)}' | kubectl apply -f - >/dev/null
+  wait_for 420 Succeed status opsrequests "$1-$2"
+  [[ "$3" == *'"Stop"'* ]] || running "$1"
+}
+# on_component FIELD TYPE JSON prints the spec of an operation on the one component.
+on_component() { jq -nc --arg field "$1" --arg type "$2" --arg c "$component" --argjson more "$3" '{type: $type, ($field): [{componentName: $c} + $more]}'; }
+
+set_param() { operate "$1" "$2" "$(on_component reconfigures Reconfiguring "{\"parameters\": [{\"key\": \"$param\", \"value\": \"$param_value\"}]}")"; }
+
+# upgrade DATABASE VERSION also moves the database to the definition of the installed chart: that is what the
+# empty name stands for. Without it KubeBlocks looks for the version in the old definition only.
+upgrade() {
+  operate "$1" "to-${2//./-}" "$(jq -nc --arg c "$component" --arg v "$2" \
+    '{type: "Upgrade", upgrade: {components: [{componentName: $c, serviceVersion: $v, componentDefinitionName: ""}]}}')"
+}
+
+# back_up DATABASE BACKUP
 back_up() {
   kubectl apply -f - >/dev/null <<YAML
 apiVersion: dataprotection.kubeblocks.io/v1alpha1
 kind: Backup
-metadata: {name: $4, namespace: lab}
-spec: {backupPolicyName: $1-$2-backup-policy, backupMethod: $3, deletionPolicy: Delete}
+metadata: {name: $2, namespace: lab}
+spec: {backupPolicyName: $1-$component-backup-policy, backupMethod: $backup, deletionPolicy: Delete}
 YAML
-  wait_for 240 Completed status backups.dataprotection.kubeblocks.io "$4"
+  wait_for 240 Completed status backups.dataprotection.kubeblocks.io "$2"
+}
+
+# backups_of DATABASE counts those that are done.
+backups_of() {
+  kubectl -n lab get backups.dataprotection.kubeblocks.io -o json |
+    jq --arg policy "$1-$component-backup-policy" '[.items[] | select(.spec.backupPolicyName == $policy and .status.phase == "Completed")] | length'
 }
 
 # restore BACKUP DATABASE restores into a new database.
 restore() {
-  operate "$2" "$2-restore" "{\"clusterName\": \"$2\", \"type\": \"Restore\", \"restore\": {\"backupName\": \"$1\", \"backupNamespace\": \"lab\", \"volumeRestorePolicy\": \"Parallel\"}}"
+  operate "$2" restore "{\"type\": \"Restore\", \"restore\": {\"backupName\": \"$1\", \"backupNamespace\": \"lab\", \"volumeRestorePolicy\": \"Parallel\"}}"
 }
+
+pod() { kubectl -n lab get pod "$1-$component-0" -o "jsonpath=$2"; }
+instance() { pod "$1" '{.metadata.uid} {.status.containerStatuses[*].restartCount}'; }
+definition() { kubectl -n lab get component "$1-$component" -o 'jsonpath={.spec.compDef}'; }
 
 echo "== cluster with KubeBlocks $KUBEBLOCKS_VERSION"
 # shellcheck disable=SC2086 # K3D_ARGS is a list
-k3d cluster create "$cluster" --no-lb --wait --timeout 180s \
+k3d cluster create "$cluster" --no-lb --wait --timeout 180s --env 'K3D_FIX_MOUNTS=1@server:*' \
   --kubeconfig-update-default=false --kubeconfig-switch-context=false \
   --k3s-arg '--disable=traefik@server:*' --k3s-arg '--disable=metrics-server@server:*' ${K3D_ARGS:-} >"$work/k3d.log" 2>&1 ||
   { cat "$work/k3d.log" >&2; exit 1; }
@@ -102,7 +148,8 @@ for crd in "$work"/*.yaml; do kubectl apply --server-side -f - <"$crd" >/dev/nul
 kubectl create namespace lab >/dev/null
 kubectl create namespace kb-system >/dev/null
 wait_for 30 serviceaccount/default kubectl -n kb-system get serviceaccount default -o name
-# Before the operator, so that both images are pulled at the same time.
+# Before the operator, so that the images are pulled at the same time.
+kubectl apply -f - <test/csi-hostpath.yaml >/dev/null
 kubectl apply -f - >/dev/null <<'YAML'
 apiVersion: v1
 kind: Pod
@@ -144,11 +191,142 @@ spec:
   credential: {name: s3, namespace: kb-system}
 YAML
 
-echo "== $addon"
+chart="charts/$addon"
 release="kubenice-$addon"
-helm install "$release" "charts/$addon" --namespace kb-system >/dev/null
-wait_for 60 Available kubectl get componentversions "$release" -o 'jsonpath={.status.phase}'
-wait_for 120 Ready kubectl get backuprepos lab -o 'jsonpath={.status.phase}'
+version="$(yq .version "$chart/Chart.yaml")"
+read -ra versions <<<"$(yq '.versions | join(" ")' "$chart/values.yaml")" # newest first
+topology="" component="$addon" backup="" param="" param_value=""
 # shellcheck source=/dev/null
 source "test/$addon.sh"
+
+# KubeBlocks deletes a job with its log as soon as it is done. A second link to the file keeps the log.
+docker exec "k3d-$cluster-server-0" sh -c \
+  'mkdir /var/log/kept; while sleep 0.5; do cp -rl /var/log/pods/lab_* /var/log/kept/ 2>/dev/null; done' &
+
+echo "== the chart before $version"
+old_version="$(hack/published.sh "$release" | awk -v v="$version" '$1 < v' | tail -n 1)"
+if [[ -n "$old_version" ]]; then
+  helm pull "oci://ghcr.io/kubenice/charts/$release" --version "$old_version" --untar --untardir "$work/old" >/dev/null 2>&1
+else
+  # A new addon is updated from itself, without its newest version.
+  old_version=0.0.9
+  mkdir "$work/old"
+  cp -R "$chart" "$work/old/$release"
+  yq -i ".version = \"$old_version\"" "$work/old/$release/Chart.yaml"
+  yq -i 'del(.versions | select(length > 1) | .[0])' "$work/old/$release/values.yaml"
+fi
+installed() { wait_for 60 Available kubectl get componentdefinitions "$release-$1" -o 'jsonpath={.status.phase}'; }
+helm install "$release" "$work/old/$release" --namespace kb-system >/dev/null
+installed "$old_version"
+wait_for 120 Ready kubectl get backuprepos lab -o 'jsonpath={.status.phase}'
+create old "${versions[1]:-${versions[0]}}"
+put old
+set_param old param
+back_up old old-1
+echo "  ok: a database runs on chart $old_version"
+
+echo "== chart $version"
+before="$(instance old)"
+helm upgrade "$release" "$chart" --namespace kb-system >/dev/null
+installed "$version"
+# KubeBlocks goes through all databases again when it starts, as after a reboot of its node.
+kubectl -n kb-system rollout restart deployment kubeblocks >/dev/null
+kubectl -n kb-system rollout status deployment kubeblocks --timeout=120s >/dev/null
+sleep 30 # to take over from the operator before, and to act on the change if it would
+expect "the update leaves a running database alone" "$(instance old)" "$before"
+
+# updated goes on with the database of the older chart.
+updated() {
+  operate old restart "$(on_component restart Restart '{}')"
+  expect "it restarts on its old definition" "$(definition old) $(get old)" "$release-$old_version 42"
+  back_up old old-2
+  echo "  ok: it is backed up"
+  upgrade old "${versions[0]}"
+  expect "an upgrade moves it to the new definition" "$(definition old) $(version_of old)" "$release-$version ${versions[0]}"
+  expect "its data is there" "$(get old)" 42
+  expect "its $param is still changed" "$(param_now old)" "$param_value"
+  back_up old old-3
+  echo "  ok: it is backed up after the upgrade"
+  restore old-1 old-copy
+  expect "a backup made with chart $old_version restores" "$(get old-copy)" 42
+}
+
+# operations does what the console offers for a running database.
+operations() {
+  create a "${versions[0]}"
+  put a
+  expect "a new database runs ${versions[0]}" "$(definition a) $(version_of a)" "$release-$version ${versions[0]}"
+  expect "a value written is read back" "$(get a)" 42
+  check a
+
+  back_up a a-1
+  restore a-1 b
+  expect "a backup restores into a new database" "$(get b)" 42
+  kubectl -n lab delete clusters.apps.kubeblocks.io b --wait=false >/dev/null
+
+  operate a scale "$(on_component verticalScaling VerticalScaling '{"requests": {"cpu": "50m", "memory": "256Mi"}, "limits": {"cpu": "1", "memory": "1Gi"}}')"
+  expect "it has more memory" "$(pod a '{.spec.containers[0].resources.limits.memory}') $(get a)" "1Gi 42"
+  scaled a
+  operate a grow "$(on_component volumeExpansion VolumeExpansion '{"volumeClaimTemplates": [{"name": "data", "storage": "2Gi"}]}')"
+  expect "its volume has grown" "$(kubectl -n lab get pvc "data-a-$component-0" -o 'jsonpath={.status.capacity.storage}')" 2Gi
+
+  set_param a param
+  expect "$param is changed" "$(param_now a)" "$param_value"
+  operate a stop '{"type": "Stop"}'
+  wait_for 60 Stopped status clusters.apps.kubeblocks.io a
+  operate a start '{"type": "Start"}'
+  expect "data and $param survive a stop" "$(get a) $(param_now a)" "42 $param_value"
+  kubectl -n lab delete pod "a-$component-0" --grace-period=0 --force >/dev/null 2>&1
+  wait_for 60 Updating status clusters.apps.kubeblocks.io a || true # it may be back already
+  running a
+  expect "data survives the loss of the pod" "$(get a)" 42
+
+  operate a expose "$(on_component expose Expose '{"switch": "Enable", "services": [{"name": "nodeport", "serviceType": "NodePort"}]}')"
+  local node port
+  node="$(kubectl get nodes -o 'jsonpath={.items[0].status.addresses[?(@.type=="InternalIP")].address}')"
+  port="$(kubectl -n lab get services -l app.kubernetes.io/instance=a -o json | jq -r '[.items[].spec | select(.type == "NodePort") | .ports[0].nodePort][0]')"
+  expect "it answers on a node port" "$(get a "$node" "$port")" 42
+}
+
+# upgrades takes a database from the oldest version to the newest, one step at a time.
+upgrades() {
+  local i last=$((${#versions[@]} - 1))
+  create c "${versions[last]}"
+  put c
+  back_up c c-0
+  for ((i = last - 1; i >= 0; i--)); do
+    upgrade c "${versions[i]}"
+    expect "an upgrade to ${versions[i]} keeps the data" "$(version_of c) $(get c)" "${versions[i]} 42"
+    # The backup tool has to follow the server to the new version.
+    back_up c "c-$((last - i))"
+    echo "  ok: ${versions[i]} is backed up"
+  done
+  kubectl -n lab patch clusters.apps.kubeblocks.io c --type merge -p \
+    "{\"spec\": {\"backup\": {\"enabled\": true, \"method\": \"$backup\", \"cronExpression\": \"* * * * *\", \"retentionPeriod\": \"1d\"}}}" >/dev/null
+  wait_for 180 $((last + 2)) backups_of c
+  echo "  ok: a scheduled backup runs"
+}
+
+# At the same time, to save time.
+tracks=(updated operations upgrades)
+pids=()
+for track in "${tracks[@]}"; do
+  "$track" >"$work/$track.log" 2>&1 &
+  pids+=("$!")
+done
+failed=""
+for i in "${!tracks[@]}"; do
+  wait "${pids[i]}" || failed=1
+  echo "-- ${tracks[i]}"
+  cat "$work/${tracks[i]}.log"
+done
+[[ -z "$failed" ]] || exit 1
+
+echo "== logs"
+node() { docker exec -i "k3d-$cluster-server-0" "$@"; }
+expect "the logs of backup and restore jobs were kept" "$(node sh -c 'ls /var/log/kept' | grep -cE '^lab_(dp-backup|restore)' | sed 's/^[1-9].*/some/')" some
+for secret in $(kubectl -n lab get secrets -o name | grep -- -account-); do
+  expect "no log holds the password in $secret" \
+    "$(kubectl -n lab get "$secret" -o 'jsonpath={.data.password}' | base64 -d | node grep -rlF -f - /var/log/kept || true)" ""
+done
 echo "== all checks passed"

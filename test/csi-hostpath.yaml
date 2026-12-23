@@ -1,0 +1,59 @@
+# A driver whose volumes can grow, which those of k3s cannot. Only for the throwaway cluster: it runs as cluster-admin.
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: csi-hostpath, namespace: kube-system}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: csi-hostpath}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: cluster-admin}
+subjects: [{kind: ServiceAccount, name: csi-hostpath, namespace: kube-system}]
+---
+apiVersion: storage.k8s.io/v1
+kind: CSIDriver
+metadata: {name: hostpath.csi.k8s.io}
+spec: {attachRequired: false, podInfoOnMount: true, fsGroupPolicy: File, volumeLifecycleModes: [Persistent]}
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: expandable}
+provisioner: hostpath.csi.k8s.io
+allowVolumeExpansion: true
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata: {name: csi-hostpath, namespace: kube-system}
+spec:
+  serviceName: csi-hostpath
+  selector: {matchLabels: {app: csi-hostpath}}
+  template:
+    metadata: {labels: {app: csi-hostpath}}
+    spec:
+      serviceAccountName: csi-hostpath
+      containers:
+        - name: provisioner
+          image: registry.k8s.io/sig-storage/csi-provisioner:v5.3.0
+          args: ["--csi-address=/csi/csi.sock"]
+          volumeMounts: [{name: socket, mountPath: /csi}]
+        - name: resizer
+          image: registry.k8s.io/sig-storage/csi-resizer:v1.14.0
+          args: ["--csi-address=/csi/csi.sock"]
+          volumeMounts: [{name: socket, mountPath: /csi}]
+        - name: registrar
+          image: registry.k8s.io/sig-storage/csi-node-driver-registrar:v2.15.0
+          args: ["--csi-address=/csi/csi.sock", "--kubelet-registration-path=/var/lib/kubelet/plugins/csi-hostpath/csi.sock"]
+          volumeMounts: [{name: socket, mountPath: /csi}, {name: registration, mountPath: /registration}]
+        - name: hostpath
+          image: registry.k8s.io/sig-storage/hostpathplugin:v1.17.0
+          args: ["--drivername=hostpath.csi.k8s.io", "--endpoint=unix:///csi/csi.sock", "--nodeid=$(NODE)"]
+          env: [{name: NODE, valueFrom: {fieldRef: {fieldPath: spec.nodeName}}}]
+          securityContext: {privileged: true}
+          volumeMounts:
+            - {name: socket, mountPath: /csi}
+            - {name: kubelet, mountPath: /var/lib/kubelet, mountPropagation: Bidirectional}
+            - {name: data, mountPath: /csi-data-dir}
+      volumes:
+        - {name: socket, hostPath: {path: /var/lib/kubelet/plugins/csi-hostpath, type: DirectoryOrCreate}}
+        - {name: registration, hostPath: {path: /var/lib/kubelet/plugins_registry, type: Directory}}
+        - {name: kubelet, hostPath: {path: /var/lib/kubelet, type: Directory}}
+        - {name: data, hostPath: {path: /var/lib/csi-hostpath, type: DirectoryOrCreate}}

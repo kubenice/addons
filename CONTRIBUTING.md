@@ -1,17 +1,59 @@
 # Contributing
 
-An addon is a chart in `charts/<engine>` and a live test in `test/<engine>.sh`. Start from `mariadb`. CI finds both by their names.
+An addon is a chart in `charts/<engine>` and a live test in `test/<engine>.sh`. CI finds both by their names, runs the same checks on every addon and publishes the chart once they pass.
 
-## Run the checks
+## Add an engine
 
-```sh
-hack/check.sh mariadb   # seconds, no cluster
-test/e2e.sh mariadb     # about ten minutes, in a throwaway k3d cluster
-```
+1. Choose the image by the rules under [Images](#images).
+2. Copy `charts/mariadb` and change it until the chart has everything in the table below.
+3. Copy `test/mariadb.sh` and fill it in, as described under [The live test](#the-live-test).
+4. Run the checks:
 
-You need docker with buildx, helm, k3d, jq and [yq](https://github.com/mikefarah/yq). The scripts also look for tools in `bin/`, which git ignores.
+   ```sh
+   hack/check.sh <engine>   # seconds, no cluster
+   test/e2e.sh <engine>     # five to fifteen minutes, in a throwaway k3d cluster
+   ```
 
-The live test creates a database, writes to it, backs it up and restores it. It also upgrades through every version in the chart and installs a newer chart while a database runs. A new addon needs the same coverage, except for features the engine doesn't have.
+   You need docker with buildx, helm, k3d, jq and [yq](https://github.com/mikefarah/yq). The scripts also look for tools in `bin/`, which git ignores.
+5. Add the engine to the table in the README and open a pull request.
+6. After the merge, CI publishes the chart. GitHub makes the first package of an engine private, so that run fails and prints the page where an owner can make it public. Then run the job again.
+
+An addon is ready for [KubeNice](https://github.com/kubenice/kubenice) when CI has published it. KubeNice carries its own copy of the chart, so a maintainer copies it there and runs KubeNice's own test of the engine.
+
+### What the chart needs
+
+| What people do in KubeNice | What makes it work |
+| --- | --- |
+| Pick an engine, a topology and a version | A ClusterDefinition named `kubenice-<engine>`, and a ComponentVersion with one release per version |
+| Connect, inside the cluster or through a node port | A service named `default`, and a system account with `initAccount: true` |
+| Give the database more memory | A configuration computed from the memory limit, and `reRenderResourceTypes: [vscale]` in the ParamConfigRenderer |
+| Give it more storage | A volume named `data` |
+| Change parameters | A ParametersDefinition with a schema, a ParamConfigRenderer, and `externalManaged: true` on the configuration |
+| Back up, by hand or on a schedule, and restore | An ActionSet, and a BackupPolicyTemplate with the method, an entry under `schedules` and the tool's image for every version |
+| Upgrade | A server that upgrades its own data when it starts, or does so in its start script |
+| See charts and alerts | An exporter that listens on a named port |
+
+Backup and restore scripts must not print a password, not even when they fail.
+
+### The live test
+
+`test/e2e.sh` goes through that table on a real cluster. It also starts a database on the chart that was published before, updates the chart, and checks that the database keeps running, can still be backed up and moves to the new chart when someone upgrades it. A new addon has no earlier chart, so it is updated from itself without its newest version.
+
+`test/<engine>.sh` tells it how to talk to the engine:
+
+| Name | What it is |
+| --- | --- |
+| `topology`, `component` | The topology to create and its component. `component` is the name of the addon unless you set it |
+| `backup` | The backup method |
+| `param`, `param_value` | A parameter to change, and a value that isn't its default |
+| `put DATABASE` | Writes the value 42 |
+| `get DATABASE [HOST PORT]` | Prints that value, read through the Service or from the given address |
+| `version_of DATABASE` | Prints the version the server reports |
+| `param_now DATABASE` | Prints the parameter's value on the server |
+| `check DATABASE` | Checks only this engine needs, such as the metrics that KubeNice draws |
+| `scaled DATABASE` | Checks what has to follow a change of memory from 512 MiB to 1 GiB |
+
+The shared checks run one instance. If the engine has replicas, use `check` to scale out and in, to stop the primary and see another instance take over, and to back up from a replica.
 
 ## Images
 
@@ -19,15 +61,16 @@ Use the image that the project publishes itself. Take Docker's official images f
 
 Write the full version in the tag, such as `11.8.10`, and leave out the digest. KubeBlocks 1.0 compares the image in the pod's spec with the one the node reports, which never has the digest, so the database would stay in `Creating`. The image has to exist for amd64 and arm64.
 
-## Changing a chart that people already use
+## Change a chart that people already use
 
-KubeBlocks keeps reading the chart's objects while a database runs, so a careless change can restart or break it.
+KubeBlocks keeps reading the chart's objects while a database runs, so a careless change can break it. `hack/check.sh` refuses the mistakes below.
 
-- Never remove a version or change its image. KubeBlocks applies that to every database on the version at once.
-- Raise the chart version for every change. CI refuses other content under a version that is already published. Each part of the version is one digit, because KubeBlocks sorts the definitions as text.
+- Raise the chart version for every change. Each part of the version is one digit, because KubeBlocks sorts the definitions as text.
 - Put the chart version at the end of every object's name, and keep the object with `helm.sh/resource-policy: keep`. ClusterDefinition and ComponentVersion are the exceptions: all chart versions share them.
+- Never remove a version, a topology or a component. KubeBlocks looks up the version of every running database in the ComponentVersion.
+- Let the BackupPolicyTemplate name the ComponentDefinition of its own chart, and give it the backup image for every version.
 
-A push to `main` publishes and signs the chart versions that aren't out yet.
+An update of the chart restarts nothing. A database keeps its definition and its images until someone upgrades it, and only then gets what you changed. The upgrade has to send `componentDefinitionName: ""`, which stands for the newest definition. Without it the database gets the new version on its old definition, whose backup method doesn't know that version, and its backups never finish.
 
 ## Licences
 

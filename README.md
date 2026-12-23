@@ -50,6 +50,25 @@ It listens on `shop-mariadb:3306`. KubeBlocks generates the root password and ke
 
 `helm upgrade` to a newer chart doesn't restart your databases. Each one stays on the definition it was created with, so the old definitions remain in the cluster after an update.
 
+Upgrade a database like this, also to move it to the new chart. It restarts once:
+
+```yaml
+apiVersion: operations.kubeblocks.io/v1alpha1
+kind: OpsRequest
+metadata:
+  name: shop-upgrade
+spec:
+  clusterName: shop
+  type: Upgrade
+  upgrade:
+    components:
+      - componentName: mariadb
+        serviceVersion: "11.8.10"
+        componentDefinitionName: ""   # the newest one
+```
+
+Don't leave out `componentDefinitionName`: a version that is new in this chart can't be backed up on an older definition. MariaDB can't go back to an older version, so take a backup first.
+
 Delete your databases before you run `helm uninstall`. The definitions that carry a chart version stay behind; you can delete them once no database or backup needs them.
 
 ## Check the signature
