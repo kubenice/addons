@@ -103,7 +103,7 @@ on_component() { jq -nc --arg field "$1" --arg type "$2" --arg c "$component" --
 set_param() { operate "$1" "$2" "$(on_component reconfigures Reconfiguring "{\"parameters\": [{\"key\": \"$param\", \"value\": \"$param_value\"}]}")"; }
 
 # upgrade DATABASE VERSION also moves the database to the definition of the installed chart: that is what the
-# empty name stands for. Without it KubeBlocks looks for the version in the old definition only.
+# empty name stands for. The backup method of an older definition doesn't know a version that is new in the chart.
 upgrade() {
   operate "$1" "to-${2//./-}" "$(jq -nc --arg c "$component" --arg v "$2" \
     '{type: "Upgrade", upgrade: {components: [{componentName: $c, serviceVersion: $v, componentDefinitionName: ""}]}}')"
