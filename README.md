@@ -65,6 +65,22 @@ Use an odd number. The servers that remain need a majority to go on, so four sur
 
 Galera copies InnoDB tables only, and each table should have a primary key.
 
+After a failure of all servers they compare their data, and the one with the newest starts first. For that they wait until all have answered. If one is lost for good, choose a server yourself. This prints the number of the last change on each server that waits:
+
+```sh
+kubectl logs shop-mariadb-0 -c mariadb | grep 'on disk'
+```
+
+Take the server with the highest number, here `shop-mariadb-1`. Changes that only the lost server had are gone.
+
+```sh
+kubectl exec shop-mariadb-1 -c mariadb -- \
+  sed -i 's/^safe_to_bootstrap: .*/safe_to_bootstrap: 1/' /var/lib/mysql/data/grastate.dat
+kubectl delete pod shop-mariadb-1
+```
+
+Do this only when the lost server can't come back by itself. If it ran on, you would have two databases.
+
 ### TLS
 
 Add `tls: true` and `issuer: {name: KubeBlocks}` to the component. Clients can then encrypt their connections; the certificate authority is in the file `/tls/ca.crt` of each pod.
@@ -72,6 +88,8 @@ Add `tls: true` and `issuer: {name: KubeBlocks}` to the component. Clients can t
 TLS covers clients only. The servers of a Galera cluster talk to each other without encryption, and so do the backup jobs. If someone could listen in on your cluster's network, encrypt it in the network plugin.
 
 ## Back up and restore
+
+Since chart 1.2.0 every database writes binary logs, also without backups. They hold the changes of the last day and take that much space on the data volume.
 
 You need a BackupRepo in KubeBlocks. This backs the database up every night and also copies its binary logs every minute:
 
