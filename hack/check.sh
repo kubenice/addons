@@ -65,8 +65,11 @@ for addon in "$@"; do
   [[ "$version" =~ ^[0-9]\.[0-9]\.[0-9]$ ]] || fail "chart version $version: every part must be one digit"
 
   jq -r --arg name "$name" --arg version "$version" --arg sources "$sources" --rawfile images "$work/images" '
-    ([.[] | select(.kind == "BackupPolicyTemplate") | .. | .serviceVersions? // empty | .[]]) as $mapped
+    # KubeBlocks takes the text as a name, as the start of a name or as a pattern.
+    def names($text): . == $text or startswith($text) or test($text);
+    ([.[] | select(.kind == "ComponentVersion") | .spec.releases[].serviceVersion]) as $versions
     | ([.[] | select(.kind == "ComponentDefinition") | .metadata.name]) as $definitions
+    | ([.[] | select(.kind == "ActionSet" and .spec.backupType == "Continuous") | .metadata.name]) as $logs
     | (.[]
       | (.kind + " " + .metadata.name) as $id
       | (.kind == "ClusterDefinition" or .kind == "ComponentVersion") as $shared
@@ -78,8 +81,16 @@ for addon in "$@"; do
         (select((.apiVersion | startswith("apps.kubeblocks.io/")) and .metadata.annotations["kubeblocks.io/crd-api-version"] != .apiVersion) | "\($id): KubeBlocks ignores it without the annotation kubeblocks.io/crd-api-version"),
         (select($versioned) | .spec | (.compDefs[]?, .componentDef?) | strings
           | select(. as $def | $definitions | index($def) | not) | "\($id): is for \(.), want the name of a ComponentDefinition in this chart, or it also changes databases of other chart versions"),
-        (select(.kind == "ComponentVersion" and ($mapped | length > 0)) | .spec.releases[].serviceVersion
-          | select(. as $v | $mapped | index($v) | not) | "\($id): no backup method maps \(.), so its backups never finish")),
+        (select(.kind == "BackupPolicyTemplate") | .spec.backupMethods[] | "\($id): method \(.name)" as $method
+          | (([.env[]?.valueFrom.versionMapping[]?.serviceVersions[]?]) as $mapped | select($mapped | length > 0)
+              | $versions - $mapped | .[] | "\($method) maps no image for \(.), so its backups never finish"),
+            (select((.actionSetName | IN($logs[])) and (.targetVolumes | not))
+              | "\($method) has no targetVolumes, so KubeBlocks leaves out the full backup and restores the logs into an empty database")),
+        (select(.kind == "ClusterDefinition") | .spec.topologies[] | .name as $topology | (.components[]?, .shardings[]?) | .compDef // empty | . as $text
+          | [$definitions[] | select(names($text))] | select(length != 1)
+          | "\($id): \($text) of topology \($topology) is for \(length) definitions of this chart, want one"),
+        (select(.kind == "ComponentVersion") | [.spec.compatibilityRules[].compDefs[]] as $texts
+          | $definitions[] | select(any(names($texts[]); .) | not) | "\($id): no rule is for \(.), so it has no version to run")),
       ($images | split("\n")[] | select(. != "")
         | (select(test($sources) | not) | "\(.): not from an allowed registry"),
           (select(test("@")) | "\(.): KubeBlocks 1.0 never counts a pod as running when its image has a digest"),

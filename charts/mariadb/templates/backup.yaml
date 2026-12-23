@@ -102,15 +102,17 @@ spec:
                   - {{ . | quote }}
                 mappedValue: {{ . | quote }}
               {{- end }}
-      targetVolumes:
+      targetVolumes: &data
         volumeMounts:
           - name: data
             mountPath: /var/lib/mysql
-    # For a restore to a point in time. It reads the binary logs from the server, so it needs no volume.
+    # For a restore to a point in time. It reads the binary logs from the server, but without the volume
+    # KubeBlocks would leave out the full backup and restore the logs into an empty database.
     - name: archive-binlog
       snapshotVolumes: false
       actionSetName: kubenice-mariadb-binlog-{{ .Chart.Version }}
       env: *env
+      targetVolumes: *data
   schedules:
     - backupMethod: mariadb-backup
       enabled: false

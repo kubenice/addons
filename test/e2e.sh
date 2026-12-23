@@ -42,6 +42,10 @@ cleanup() {
   jobs -p | xargs kill 2>/dev/null || true
   if [[ $status -ne 0 ]]; then
     kubectl get clusters.apps.kubeblocks.io,componentversions,pods,backups.dataprotection.kubeblocks.io,opsrequests -A 2>/dev/null | grep -v kube-system >&2 || true
+    kubectl -n lab get pods --field-selector status.phase=Failed -o name 2>/dev/null | while read -r pod; do
+      echo "-- $pod"
+      kubectl -n lab logs "$pod" --all-containers --tail=15 </dev/null
+    done >&2 || true
     kubectl -n lab get events --field-selector type=Warning --sort-by=.lastTimestamp 2>/dev/null | tail -n 15 >&2 || true
     if [[ -n "${HOLD:-}" && -z "$interrupted" ]]; then
       echo "failed; $cluster is kept until interrupted" >&2
@@ -146,10 +150,12 @@ backups_of() {
     jq --arg policy "$1-$component-backup-policy" '[.items[] | select(.spec.backupPolicyName == $policy and .status.phase == "Completed")] | length'
 }
 
-# restore BACKUP DATABASE [TIME] restores into a new database.
+# restore BACKUP DATABASE [TIME] restores into a new database. KubeBlocks calls it Running, and the operation a success,
+# before the logs are replayed, and also when that fails.
 restore() {
   operate "$2" restore "$(jq -nc --arg backup "$1" --arg time "${3:-}" '{type: "Restore", restore: ({backupName: $backup,
     backupNamespace: "lab", volumeRestorePolicy: "Parallel"} + if $time == "" then {} else {restorePointInTime: $time} end)}')"
+  wait_for 120 true kubectl -n lab get component "$2-$component" -o 'jsonpath={.metadata.annotations.kubeblocks\.io/restore-done}'
 }
 
 # keep_logs DATABASE copies its logs to the backup repository from now on, and copied_until prints until when.
@@ -335,6 +341,9 @@ operations() {
   wait_for 60 Stopped status clusters.apps.kubeblocks.io a
   operate a start '{"type": "Start"}'
   expect "data and $param survive a stop" "$(get a) $(param_now a)" "42 $param_value"
+  killed "a-$component-0"
+  wait_for 60 42 get a
+  echo "  ok: data survives a crash of the server"
   kubectl -n lab delete pod "a-$component-0" --grace-period=0 --force >/dev/null 2>&1
   wait_for 60 Updating status clusters.apps.kubeblocks.io a || true # it may be back already
   back a
@@ -421,6 +430,15 @@ through() {
 kept() { comm -23 <(cut -d ' ' -f 1 "$work/$1.confirmed" | sort) <(written "$1" | sort) | xargs; }
 
 switched() { operate ha "$1" "$(on_component switchover Switchover "$2")"; wait_for 60 yes primary_is_not ha "$3"; }
+# killed POD... ends the servers as a power cut does: at once, without a chance to write anything.
+killed() {
+  local pod pids=()
+  for pod in "$@"; do
+    pids+=("$(node sh -c 'crictl inspect --output go-template --template "{{.info.pid}}" "$(crictl ps -q --name "^$1\$" --label "io.kubernetes.pod.name=$2")"' \
+      sh "$(kubectl -n lab get pod "$pod" -o 'jsonpath={.spec.containers[0].name}')" "$pod")")
+  done
+  node kill -9 "${pids[@]}"
+}
 crashed() { kubectl -n lab delete pod "$1" --grace-period=0 --force >/dev/null 2>&1; wait_for 90 yes primary_is_not ha "$1"; }
 has_nodes() { wait_for 420 "$2" eval "nodes $1 | wc -w | xargs"; }
 
@@ -457,10 +475,12 @@ nodes_fail() {
   through 20 "a changed $param" ha set_param ha param
   expect "$param is changed" "$(param_now ha)" "$param_value"
 
+  # shellcheck disable=SC2046 # a list of pods
+  killed $(nodes ha)
   kubectl -n lab delete pods -l "app.kubernetes.io/instance=ha,apps.kubeblocks.io/component-name=$component" --grace-period=0 --force >/dev/null 2>&1
   has_nodes ha "$all"
   back ha
-  echo "  ok: it comes back by itself after all nodes were lost at once"
+  echo "  ok: it comes back by itself after a power cut on all nodes"
   operate ha stop '{"type": "Stop"}'
   wait_for 90 Stopped status clusters.apps.kubeblocks.io ha
   operate ha start '{"type": "Start"}'
