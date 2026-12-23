@@ -46,6 +46,11 @@ cleanup() {
       echo "-- $pod"
       kubectl -n lab logs "$pod" --all-containers --tail=15 </dev/null
     done >&2 || true
+    kubectl -n lab get pods -o json 2>/dev/null | jq -r '.items[] | .metadata.name as $pod | .status.containerStatuses[]? | select(.restartCount > 0) | "\($pod) \(.name)"' |
+      while read -r pod container; do
+        echo "-- $pod $container before its last restart"
+        kubectl -n lab logs "$pod" -c "$container" --previous --tail=80 </dev/null
+      done >&2 || true
     kubectl -n lab get events --field-selector type=Warning --sort-by=.lastTimestamp 2>/dev/null | tail -n 15 >&2 || true
     if [[ -n "${HOLD:-}" && -z "$interrupted" ]]; then
       echo "failed; $cluster is kept until interrupted" >&2

@@ -25,9 +25,12 @@ done="$((10#0${gtid##*-}))"
 until="$(date -d "$DP_RESTORE_TIME" +%s)"
 echo "the backup ends with transaction $done"
 
+# A changed row can be larger in the log than the server accepts in one statement.
+packet="$(client --skip-column-names -e 'SELECT @@GLOBAL.max_allowed_packet; SET GLOBAL max_allowed_packet = 1073741824')"
+
 # Transactions can't be replayed twice, so a second attempt must not start.
 client -e 'CREATE TABLE mysql.kubenice_replay (started DATETIME) ENGINE=InnoDB' ||
-  { echo "an earlier attempt stopped halfway; restore into a new database" >&2; exit 1; }
+  { echo "if the table exists, an earlier attempt stopped halfway; restore into a new database" >&2; exit 1; }
 
 export DATASAFED_BACKEND_BASE_PATH="$DP_BACKUP_BASE_PATH"
 datasafed list -f / | sed 's#^/##' | grep '^[0-9].*\.zst$' | sort >"$work/copies"
@@ -44,5 +47,5 @@ while IFS=- read -r from to begins <&3; do
   echo "replayed transactions $((done + 1)) to $to"
   done=$to
 done 3<"$work/copies"
-client -e 'DROP TABLE mysql.kubenice_replay'
+client -e "DROP TABLE mysql.kubenice_replay; SET GLOBAL max_allowed_packet = $packet"
 echo "the database is as it was at $DP_RESTORE_TIME"

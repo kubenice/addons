@@ -22,12 +22,15 @@ buffer_pool() { query "$1" 'SELECT @@GLOBAL.innodb_buffer_pool_size'; }
 
 put_more() {
   query "$1" "CREATE USER more IDENTIFIED BY 'x1'; CREATE VIEW lab.view AS SELECT value + 1 AS value FROM lab.answers WHERE id = 1; GRANT SELECT ON lab.* TO more;
-    CREATE TRIGGER lab.t AFTER INSERT ON lab.answers FOR EACH ROW INSERT INTO lab.numbers VALUES (NEW.id); INSERT INTO lab.answers VALUES (2, 43)"
+    CREATE TRIGGER lab.t AFTER INSERT ON lab.answers FOR EACH ROW INSERT INTO lab.numbers VALUES (NEW.id); INSERT INTO lab.answers VALUES (2, 43);
+    CREATE TABLE lab.large (id INT PRIMARY KEY, value LONGBLOB) ENGINE=InnoDB; INSERT INTO lab.large VALUES (1, REPEAT('a', 7000000));
+    UPDATE lab.large SET value = CONCAT(value, 'b')"
 }
 # get_more prints 43 when all that put_more did is there, once.
 get_more() {
   query "$1" "SELECT value FROM lab.answers WHERE id = (SELECT n FROM lab.numbers) AND value = (SELECT value FROM lab.view)
-    AND EXISTS (SELECT 1 FROM information_schema.USER_PRIVILEGES WHERE GRANTEE = '\\'more\\'@\\'%\\'')"
+    AND EXISTS (SELECT 1 FROM information_schema.USER_PRIVILEGES WHERE GRANTEE = '\\'more\\'@\\'%\\'')
+    AND EXISTS (SELECT 1 FROM lab.large WHERE LENGTH(value) = 7000001)"
 }
 drop() { query "$1" "DROP DATABASE lab"; }
 

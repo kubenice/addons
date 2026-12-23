@@ -22,21 +22,36 @@ sql() { mariadb --defaults-extra-file="$work/client.cnf" --connect-timeout=10 --
 number() { local gtid="${1##*,}"; echo "$((10#0${gtid##*-}))"; }
 
 until sql 'SELECT 1' >/dev/null; do sleep 5 & wait $!; done
-copies() { datasafed list -f / | sed 's#^/##' | grep '^[0-9].*\.zst$' | sort || true; }
-mapfile -t have < <(copies)
+files="$(datasafed list -f /)"
+mapfile -t have < <(grep -oE '[0-9-]+\.zst$' <<<"$files" | sort)
+# In a repository on a file system, a job that was killed leaves part of its last copy under the full name.
+if ((${#have[@]} > 0)); then
+  datasafed pull "/${have[-1]}" "$work/last" # ends the script when the repository doesn't answer
+  if ! datasafed pull -d zstd-fastest "/${have[-1]}" "$work/last" || [[ ! -s "$work/last" ]]; then
+    echo "${have[-1]} is not complete, so it is copied again"
+    datasafed rm "/${have[-1]}"
+    unset 'have[-1]'
+  fi
+  rm "$work/last"
+fi
 
 while :; do
+  # A query that fails ends the script, so that the time until which a restore is possible stands still. In a
+  # cluster this one waits until the node has all that was committed before, and fails when it lost the others.
   now="$(date +%s)"
-  position="$(number "$(sql 'SELECT @@gtid_binlog_pos')")"
+  gtid="$(sql "SET SESSION wsrep_sync_wait = 1; SELECT @@gtid_binlog_pos FROM (SELECT COUNT(*) FROM mysql.db) t")"
+  position="$(number "$gtid")"
   archived=0
   ((${#have[@]} == 0)) || IFS=- read -r _ archived _ <<<"${have[-1]}"
   archived=$((10#$archived))
   # Only a log that the server has finished can be copied.
   ((position <= archived)) || sql 'FLUSH NO_WRITE_TO_BINLOG BINARY LOGS'
 
-  mapfile -t logs < <(sql 'SHOW BINARY LOGS' | cut -f 1)
+  names="$(sql 'SHOW BINARY LOGS')"
+  mapfile -t logs < <(cut -f 1 <<<"$names")
   for ((i = 0; i < ${#logs[@]} - 1; i++)); do
-    read -r from to < <(sql "SELECT CONCAT('.', BINLOG_GTID_POS('${logs[i]}', 4)), CONCAT('.', BINLOG_GTID_POS('${logs[i + 1]}', 4))")
+    range="$(sql "SELECT CONCAT('.', BINLOG_GTID_POS('${logs[i]}', 4)), CONCAT('.', BINLOG_GTID_POS('${logs[i + 1]}', 4))")"
+    read -r from to <<<"$range"
     from="$(number "${from#.}")" to="$(number "${to#.}")"
     ((to > from && to > archived)) || continue
     mariadb-binlog --defaults-extra-file="$work/client.cnf" --read-from-remote-server --raw --result-file="$work/" "${logs[i]}"
@@ -49,6 +64,8 @@ while :; do
     have+=("$name")
     archived=$to
   done
+  complete=""
+  if ((archived >= position)); then complete=1; else echo "the server has no log of the transactions $((archived + 1)) to $position" >&2; fi
 
   # A copy can go when the one after it is old enough too.
   while ((${#have[@]} > 1 && ${DP_TTL_SECONDS:-0} > 0)); do
@@ -58,7 +75,7 @@ while :; do
     have=("${have[@]:1}")
   done
 
-  if ((${#have[@]} > 0)); then
+  if [[ -n "$complete" ]] && ((${#have[@]} > 0)); then
     # The range starts after the last gap. There is one when nothing was copied until the server removed a log.
     first="${have[-1]}"
     for ((i = ${#have[@]} - 2; i >= 0; i--)); do

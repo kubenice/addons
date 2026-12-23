@@ -16,8 +16,11 @@ ready="$(sql "SELECT GROUP_CONCAT(VARIABLE_VALUE ORDER BY VARIABLE_NAME) FROM in
 last() { sql "SELECT node FROM mysql.kubenice_primary $1 ORDER BY number DESC, id DESC LIMIT 1"; }
 primary() { last "WHERE node IN (SELECT node_name FROM mysql.wsrep_cluster_members)"; }
 me="$(hostname)"
-primary="$(primary 2>/dev/null)" ||
+# It also fails when the server is busy, so the answer after it counts.
+primary="$(primary 2>/dev/null)" || {
   sql "CREATE TABLE IF NOT EXISTS mysql.kubenice_primary (id UUID PRIMARY KEY, number INT NOT NULL, node VARCHAR(255) NOT NULL) ENGINE=InnoDB"
+  primary="$(primary)"
+}
 # The one before has left. Whoever takes over goes to the end of the list, or the other would get it back.
 if [[ -z "$primary" || ("$primary" == "$me" && "$(last "")" != "$me") ]]; then
   number="$(sql "SELECT COALESCE(MAX(number), 0) + 1 FROM mysql.kubenice_primary")"
