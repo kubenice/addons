@@ -14,7 +14,8 @@ for chart in charts/*/; do
     *) echo "ghcr.io did not say whether $name $version is published" >&2; exit 1 ;;
   esac
   helm package "$chart" --destination "$out"
-  pushed="$(helm push "$out/$name-$version.tgz" oci://ghcr.io/kubenice/charts 2>&1)"
+  # Helm writes the digest to stderr.
+  pushed="$(helm push "$out/$name-$version.tgz" oci://ghcr.io/kubenice/charts 2>&1)" || { echo "$pushed" >&2; exit 1; }
   echo "$pushed"
   cosign sign --yes "ghcr.io/kubenice/charts/$name@$(awk '$1 == "Digest:" { print $2 }' <<<"$pushed")"
   [[ "$(hack/published.sh "$name" "$version")" == 200 ]] || {
