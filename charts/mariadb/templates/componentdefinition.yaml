@@ -78,6 +78,20 @@ spec:
             mountPath: /var/lib/mysql
           - name: config
             mountPath: /etc/mysql/conf.d
+        # The entrypoint is process 1 until it starts the server, and Linux drops a SIGTERM that process 1 doesn't
+        # handle. The pod would then hang for the whole grace period, so the signal waits for the server.
+        lifecycle:
+          preStop:
+            exec:
+              command:
+                - bash
+                - -c
+                - |
+                  until [[ "$(</proc/1/comm)" == mariadbd ]]; do sleep 0.2; done
+                  for _ in {1..60}; do
+                    mariadb-admin --protocol=socket --skip-ssl --connect-timeout=2 ping && break
+                    sleep 0.5
+                  done
         # Passes only once the server listens on TCP, which the entrypoint's temporary server does not.
         # Up to an hour: a restart in the middle of the first start would leave a half-made data directory.
         startupProbe:

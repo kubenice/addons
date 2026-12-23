@@ -36,6 +36,8 @@ An addon is ready for [KubeNice](https://github.com/kubenice/kubenice) when CI h
 
 Backup and restore scripts must not print a password, not even when they fail.
 
+The server has to stop when it is told to, even while it is starting. A start script that is process 1 loses the signal, and the pod then hangs until its grace period is over. See `preStop` in `charts/mariadb`.
+
 ### The live test
 
 `test/e2e.sh` goes through that table on a real cluster. It also starts a database on the chart that was published before, updates the chart, and checks that the database keeps running, can still be backed up and moves to the new chart when someone upgrades it. A new addon has no earlier chart, so it is updated from itself without its newest version.

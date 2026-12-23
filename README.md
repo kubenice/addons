@@ -14,7 +14,7 @@ You need a cluster with KubeBlocks 1.0. We test with 1.0.2.
 
 ```sh
 helm install kubenice-mariadb oci://ghcr.io/kubenice/charts/kubenice-mariadb \
-  --version 1.1.0 --namespace kb-system
+  --version 1.1.1 --namespace kb-system
 ```
 
 If [KubeNice](https://github.com/kubenice/kubenice) manages your cluster, install MariaDB from its console instead. KubeNice ships its own copy of the chart, and the two use the same object names.
@@ -76,7 +76,7 @@ Delete your databases before you run `helm uninstall`. The definitions that carr
 CI signs each chart with [cosign](https://github.com/sigstore/cosign):
 
 ```sh
-cosign verify ghcr.io/kubenice/charts/kubenice-mariadb:1.1.0 \
+cosign verify ghcr.io/kubenice/charts/kubenice-mariadb:1.1.1 \
   --certificate-identity https://github.com/kubenice/addons/.github/workflows/ci.yml@refs/heads/main \
   --certificate-oidc-issuer https://token.actions.githubusercontent.com
 ```
