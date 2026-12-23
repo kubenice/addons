@@ -434,6 +434,7 @@ switched() { operate ha "$1" "$(on_component switchover Switchover "$2")"; wait_
 killed() {
   local pod pids=()
   for pod in "$@"; do
+    # shellcheck disable=SC2016 # expanded in the node
     pids+=("$(node sh -c 'crictl inspect --output go-template --template "{{.info.pid}}" "$(crictl ps -q --name "^$1\$" --label "io.kubernetes.pod.name=$2")"' \
       sh "$(kubectl -n lab get pod "$pod" -o 'jsonpath={.spec.containers[0].name}')" "$pod")")
   done
