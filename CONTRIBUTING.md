@@ -4,10 +4,11 @@ An addon is a chart in `charts/<engine>` and a live test in `test/<engine>.sh`. 
 
 ## Add an engine
 
-1. Choose the image by the rules under [Images](#images).
-2. Copy `charts/mariadb` and change it until the chart has everything in the table below.
-3. Copy `test/mariadb.sh` and fill it in, as described under [The live test](#the-live-test).
-4. Run the checks:
+1. Read the engine's addon in [kubeblocks-addons](https://github.com/apecloud/kubeblocks-addons/tree/main/addons) first: its topologies, start scripts, failover and backups. Write down in the pull request what you take, and what you leave out and why. Two things often rule a part out: an image that only ApeCloud builds, and a KubeBlocks version newer than the one `test/e2e.sh` installs.
+2. Choose the image by the rules under [Images](#images).
+3. Copy `charts/mariadb` and change it until the chart has everything in the table below.
+4. Copy `test/mariadb.sh` and fill it in, as described under [The live test](#the-live-test).
+5. Run the checks:
 
    ```sh
    hack/check.sh <engine>   # seconds, no cluster
@@ -15,8 +16,8 @@ An addon is a chart in `charts/<engine>` and a live test in `test/<engine>.sh`. 
    ```
 
    You need docker with buildx, helm, k3d, jq and [yq](https://github.com/mikefarah/yq). The scripts also look for tools in `bin/`, which git ignores.
-5. Add the engine to the table in the README and open a pull request.
-6. After the merge, CI publishes the chart. GitHub makes the first package of an engine private, so that run fails and prints the page where an owner can make it public. Then run the job again.
+6. Add the engine to the table in the README and open a pull request.
+7. After the merge, CI publishes the chart. GitHub makes the first package of an engine private, so that run fails and prints the page where an owner can make it public. Then run the job again.
 
 An addon is ready for [KubeNice](https://github.com/kubenice/kubenice) when CI has published it. KubeNice carries its own copy of the chart, so a maintainer copies it there and runs KubeNice's own test of the engine.
 
