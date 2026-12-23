@@ -19,7 +19,8 @@ work="$(mktemp -d)"
 export KUBECONFIG="$work/kubeconfig"
 interrupted=""
 
-kubectl() { docker exec -i "k3d-$cluster-server-0" kubectl "$@"; }
+node() { docker exec -i "k3d-$cluster-server-0" "$@"; }
+kubectl() { node kubectl "$@"; }
 
 cleanup() {
   status=$?
@@ -136,8 +137,16 @@ instance() { pod "$1" '{.metadata.uid} {.status.containerStatuses[*].restartCoun
 definition() { kubectl -n lab get component "$1-$component" -o 'jsonpath={.spec.compDef}'; }
 
 echo "== cluster with KubeBlocks $KUBEBLOCKS_VERSION"
+# AWS stops sending data to an address that got 500 GB from it in a month, and GitHub's runners share theirs.
+# Docker Hub has the same images, and k3s still asks AWS when Docker Hub refuses.
+cat >"$work/registries.yaml" <<'YAML'
+mirrors:
+  public.ecr.aws:
+    endpoint: ["https://registry-1.docker.io"]
+    rewrite: {"^docker/library/(.*)": "library/$1"}
+YAML
 # shellcheck disable=SC2086 # K3D_ARGS is a list
-k3d cluster create "$cluster" --no-lb --wait --timeout 180s --env 'K3D_FIX_MOUNTS=1@server:*' \
+k3d cluster create "$cluster" --registry-config "$work/registries.yaml" --no-lb --wait --timeout 180s --env 'K3D_FIX_MOUNTS=1@server:*' \
   --kubeconfig-update-default=false --kubeconfig-switch-context=false \
   --k3s-arg '--disable=traefik@server:*' --k3s-arg '--disable=metrics-server@server:*' ${K3D_ARGS:-} >"$work/k3d.log" 2>&1 ||
   { cat "$work/k3d.log" >&2; exit 1; }
@@ -285,6 +294,16 @@ operations() {
   back a
   echo "  ok: data survives the loss of the pod"
 
+  # A change of memory also changes the configuration, so KubeBlocks may stop a pod that it has just started.
+  local server
+  server="$(pod a '{.spec.containers[0].name}')"
+  kubectl -n lab delete pod "a-$component-0" >/dev/null
+  node timeout 60 sh -c "until crictl ps -q --name '^$server\$' --label io.kubernetes.pod.name=a-$component-0 | grep -q .; do :; done"
+  kubectl -n lab delete pod "a-$component-0" --timeout=90s >/dev/null ||
+    { echo "a pod that is told to stop while its server starts doesn't stop" >&2; return 1; }
+  back a
+  echo "  ok: it stops even while it starts"
+
   operate a expose "$(on_component expose Expose '{"switch": "Enable", "services": [{"name": "nodeport", "serviceType": "NodePort"}]}')"
   local node port
   node="$(kubectl get nodes -o 'jsonpath={.items[0].status.addresses[?(@.type=="InternalIP")].address}')"
@@ -328,7 +347,6 @@ done
 [[ -z "$failed" ]] || exit 1
 
 echo "== logs"
-node() { docker exec -i "k3d-$cluster-server-0" "$@"; }
 expect "the logs of backup and restore jobs were kept" "$(node sh -c 'ls /var/log/kept' | grep -cE '^lab_(dp-backup|restore)' | sed 's/^[1-9].*/some/')" some
 secrets="$(kubectl -n lab get secrets -o name | grep -- -account-)" || { echo "no database has a password to look for" >&2; exit 1; }
 for secret in $secrets; do

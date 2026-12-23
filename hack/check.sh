@@ -28,6 +28,20 @@ images() {
     | unique[]'
 }
 
+# manifest IMAGE prints the list of platforms of an image. AWS stops sending data to an address that got 500 GB
+# from it in a month without signing in, and GitHub's runners share theirs. It still tells the digest then, and
+# Docker Hub has the official images under the same one.
+manifest() {
+  docker buildx imagetools inspect --raw "$1" 2>"$work/refused" && return
+  local repository="${1#public.ecr.aws/}" token digest
+  [[ "$repository" == docker/library/* ]] || { cat "$work/refused" >&2; return 1; }
+  repository="${repository%:*}"
+  token="$(curl -fsS "https://public.ecr.aws/token/?service=public.ecr.aws&scope=repository:$repository:pull" | jq -r .token)"
+  digest="$(curl -fsSI -H "Authorization: Bearer $token" -H 'Accept: application/vnd.oci.image.index.v1+json' \
+    "https://public.ecr.aws/v2/$repository/manifests/${1##*:}" | tr -d '\r' | awk 'tolower($1) == "docker-content-digest:" {print $2}')"
+  [[ -n "$digest" ]] && docker buildx imagetools inspect --raw "docker.io/${repository#docker/}@$digest"
+}
+
 # promises prints what running databases look up in the objects that all chart versions share.
 promises() {
   jq -r '.[] | (select(.kind == "ComponentVersion") | .spec.releases[] | "version \(.serviceVersion)"),
@@ -74,13 +88,13 @@ for addon in "$@"; do
   while IFS= read -r problem; do fail "$problem"; done <"$work/problems"
 
   for image in $(<"$work/images"); do
-    manifest=""
+    list=""
     # AWS answers 429 to more than a few requests in a row.
     for wait in 3 10 20 0; do
-      manifest="$(docker buildx imagetools inspect --raw "$image")" && break
+      list="$(manifest "$image")" && break
       sleep "$wait"
     done
-    platforms="$(jq -r '[.manifests[]?.platform | "\(.os)/\(.architecture)"] | unique | join(" ")' <<<"$manifest")"
+    platforms="$(jq -r '[.manifests[]?.platform | "\(.os)/\(.architecture)"] | unique | join(" ")' <<<"$list")"
     for platform in linux/amd64 linux/arm64; do
       [[ " $platforms " == *" $platform "* ]] || fail "$image: no $platform image in the registry"
     done
