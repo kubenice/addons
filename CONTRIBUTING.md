@@ -64,6 +64,13 @@ Use the image that the project publishes itself. Take Docker's official images f
 
 Write the full version in the tag, such as `11.8.10`, and leave out the digest. KubeBlocks 1.0 compares the image in the pod's spec with the one the node reports, which never has the digest, so the database would stay in `Creating`. The image has to exist for amd64 and arm64. All this goes for the images of backup and restore jobs too.
 
+## Add a version of an engine
+
+1. Put the new version at the top of `versions` in `charts/<engine>/values.yaml`. Keep the old ones, because databases still run them.
+2. In `Chart.yaml`, raise `version` and set `appVersion` to the new version. Put the new chart version in the README too.
+3. Run `hack/check.sh <engine>` and open a pull request. CI starts a database on the chart before yours, updates the chart, upgrades the database to the new version, and backs it up and restores it.
+4. Merge. CI publishes and signs the chart. Databases that already run stay on their version until someone upgrades them.
+
 ## Change a chart that people already use
 
 KubeBlocks keeps reading the chart's objects while a database runs, so a careless change can break it. `hack/check.sh` refuses a chart that breaks these rules.
