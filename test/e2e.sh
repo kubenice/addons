@@ -153,10 +153,10 @@ k3d cluster create "$cluster" --registry-config "$work/registries.yaml" --no-lb 
 k3d kubeconfig get "$cluster" >"$KUBECONFIG"
 
 crds="https://raw.githubusercontent.com/kubernetes-csi/external-snapshotter/$SNAPSHOTTER_VERSION/client/config/crd/snapshot.storage.k8s.io"
-curl -fsSL --remote-name-all --output-dir "$work" --parallel \
+curl -fsSL --remote-name-all --create-dirs --output-dir "$work/crds" --parallel \
   "https://github.com/apecloud/kubeblocks/releases/download/v$KUBEBLOCKS_VERSION/kubeblocks_crds.yaml" \
   "${crds}_volumesnapshotclasses.yaml" "${crds}_volumesnapshotcontents.yaml" "${crds}_volumesnapshots.yaml"
-for crd in "$work"/*.yaml; do kubectl apply --server-side -f - <"$crd" >/dev/null; done
+for crd in "$work"/crds/*.yaml; do kubectl apply --server-side -f - <"$crd" >/dev/null; done
 
 kubectl create namespace lab >/dev/null
 kubectl create namespace kb-system >/dev/null
