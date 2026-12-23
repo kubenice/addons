@@ -476,6 +476,12 @@ nodes_fail() {
   through 20 "a changed $param" ha set_param ha param
   expect "$param is changed" "$(param_now ha)" "$param_value"
 
+  first="$(nodes ha | tr ' ' '\n' | grep -vx "$(primaries ha)" | tail -n 1)"
+  through 10 "a node rebuilt on an empty volume" ha operate ha rebuild "$(jq -nc --arg c "$component" --arg n "$first" \
+    '{type: "RebuildInstance", force: true, rebuildFrom: [{componentName: $c, inPlace: true, instances: [{name: $n}]}]}')"
+  has_nodes ha "$all"
+  expect "all $all nodes have the data" "$(everywhere ha)" "$(times 42 "$all")"
+
   # shellcheck disable=SC2046 # a list of pods
   killed $(nodes ha)
   kubectl -n lab delete pods -l "app.kubernetes.io/instance=ha,apps.kubeblocks.io/component-name=$component" --grace-period=0 --force >/dev/null 2>&1

@@ -45,7 +45,7 @@ spec:
           volumeMounts: [{name: socket, mountPath: /csi}, {name: registration, mountPath: /registration}]
         - name: hostpath
           image: registry.k8s.io/sig-storage/hostpathplugin:v1.17.0
-          args: ["--drivername=hostpath.csi.k8s.io", "--endpoint=unix:///csi/csi.sock", "--nodeid=$(NODE)"]
+          args: ["--drivername=hostpath.csi.k8s.io", "--endpoint=unix:///csi/csi.sock", "--nodeid=$(NODE)", "--check-volume-lifecycle"]
           env: [{name: NODE, valueFrom: {fieldRef: {fieldPath: spec.nodeName}}}]
           securityContext: {privileged: true}
           volumeMounts:
