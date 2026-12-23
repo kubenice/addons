@@ -2,15 +2,18 @@
 # Checks one addon in a throwaway k3d cluster with KubeBlocks and an S3 server for the backups. The checks
 # here are what KubeNice does to a database of any engine; test/<addon>.sh says how to talk to this one.
 #
-#   test/e2e.sh mariadb
-#   HOLD=1 test/e2e.sh mariadb   on a failure, keep the cluster until interrupted
+#   test/e2e.sh mariadb            one-node databases and, when the engine has them, databases of several nodes
+#   test/e2e.sh mariadb single     only the first
+#   test/e2e.sh mariadb cluster    only the second
+#   HOLD=1 test/e2e.sh mariadb     on a failure, keep the cluster until interrupted
 #
-# Needs docker, k3d, helm, jq, yq and curl, and about 3 GB of memory.
+# Needs docker, k3d, helm, jq, yq and curl, and about 4 GB of memory for each of the two.
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 export PATH="$PWD/bin:$PATH"
 
-addon="${1:?usage: test/e2e.sh <addon>}"
+addon="${1:?usage: test/e2e.sh <addon> [single|cluster]}"
+parts="${2:-single cluster}"
 [[ -f "test/$addon.sh" ]] || { echo "no test/$addon.sh" >&2; exit 2; }
 KUBEBLOCKS_VERSION="${KUBEBLOCKS_VERSION:-1.0.2}"
 SNAPSHOTTER_VERSION=v8.2.0
@@ -18,6 +21,16 @@ cluster="addons-$addon-$$"
 work="$(mktemp -d)"
 export KUBECONFIG="$work/kubeconfig"
 interrupted=""
+
+chart="charts/$addon"
+release="kubenice-$addon"
+version="$(yq .version "$chart/Chart.yaml")"
+read -ra versions <<<"$(yq '.versions | join(" ")' "$chart/values.yaml")" # newest first
+topology="" component="$addon" account=root backup="" param="" param_value="" client_image=""
+log_backup="" cluster_topology="" cluster_replicas=3 cluster_change=2
+# shellcheck source=/dev/null
+source "test/$addon.sh"
+if [[ "$parts" == cluster && -z "$cluster_topology" ]]; then echo "$addon has no databases of several nodes"; exit; fi
 
 node() { docker exec -i "k3d-$cluster-server-0" "$@"; }
 kubectl() { node kubectl "$@"; }
@@ -66,8 +79,11 @@ running() { wait_for 420 Running status clusters.apps.kubeblocks.io "$1"; }
 # calls it Running some seconds before the server takes connections.
 back() { running "$1" && wait_for 60 42 get "$1"; }
 
-# declare_database DATABASE VERSION asks for a database small enough for the one node.
+# declare_database DATABASE VERSION [MORE] asks for a database small enough for the one node. MORE is JSON that is
+# added to its component, such as the number of replicas; a database with several is one of the cluster topology.
 declare_database() {
+  local more="${3:-"{\"replicas\": 1}"}" topology="$topology"
+  (($(jq .replicas <<<"$more") == 1)) || topology="$cluster_topology"
   kubectl apply -f - >/dev/null <<YAML
 apiVersion: apps.kubeblocks.io/v1
 kind: Cluster
@@ -79,7 +95,7 @@ spec:
   componentSpecs:
     - name: $component
       serviceVersion: "$2"
-      replicas: 1
+      <<: $more
       resources:
         requests: {cpu: 50m, memory: 256Mi}
         limits: {cpu: 500m, memory: 512Mi}
@@ -110,6 +126,9 @@ upgrade() {
     '{type: "Upgrade", upgrade: {components: [{componentName: $c, serviceVersion: $v, componentDefinitionName: ""}]}}')"
 }
 
+# password DATABASE prints the one of the administrator.
+password() { kubectl -n lab get secret "$1-$component-account-$account" -o 'jsonpath={.data.password}' | base64 -d; }
+
 # back_up DATABASE BACKUP
 back_up() {
   kubectl apply -f - >/dev/null <<YAML
@@ -127,9 +146,36 @@ backups_of() {
     jq --arg policy "$1-$component-backup-policy" '[.items[] | select(.spec.backupPolicyName == $policy and .status.phase == "Completed")] | length'
 }
 
-# restore BACKUP DATABASE restores into a new database.
+# restore BACKUP DATABASE [TIME] restores into a new database.
 restore() {
-  operate "$2" restore "{\"type\": \"Restore\", \"restore\": {\"backupName\": \"$1\", \"backupNamespace\": \"lab\", \"volumeRestorePolicy\": \"Parallel\"}}"
+  operate "$2" restore "$(jq -nc --arg backup "$1" --arg time "${3:-}" '{type: "Restore", restore: ({backupName: $backup,
+    backupNamespace: "lab", volumeRestorePolicy: "Parallel"} + if $time == "" then {} else {restorePointInTime: $time} end)}')"
+}
+
+# keep_logs DATABASE copies its logs to the backup repository from now on, and copied_until prints until when.
+keep_logs() {
+  kubectl -n lab patch clusters.apps.kubeblocks.io "$1" --type merge -p "{\"spec\": {\"backup\": {\"enabled\": false, \"method\": \"$backup\",
+    \"pitrEnabled\": true, \"continuousMethod\": \"$log_backup\", \"retentionPeriod\": \"1d\"}}}" >/dev/null
+}
+log_copy() {
+  kubectl -n lab get backups.dataprotection.kubeblocks.io -o json | jq -r --arg policy "$1-$component-backup-policy" --arg method "$log_backup" \
+    ".items[] | select(.spec.backupPolicyName == \$policy and .spec.backupMethod == \$method) | $2"
+}
+copied_after() { [[ "$(log_copy "$1" '.status.timeRange.end // ""')" > "$2" ]] && echo yes; }
+
+# to_the_second DATABASE NEW restores it as it was just before its data was deleted.
+to_the_second() {
+  local moment
+  back_up "$1" "$1-full"
+  sleep 2
+  put_more "$1"
+  sleep 2
+  moment="$(date -u +%FT%TZ)"
+  sleep 2
+  drop "$1"
+  wait_for 240 yes copied_after "$1" "$moment"
+  restore "$(log_copy "$1" .metadata.name)" "$2" "$moment"
+  expect "$2 is $1 as it was a second before its data was deleted" "$(get "$2") $(get_more "$2")" "42 43"
 }
 
 pod() { kubectl -n lab get pod "$1-$component-0" -o "jsonpath=$2"; }
@@ -204,17 +250,12 @@ spec:
   credential: {name: s3, namespace: kb-system}
 YAML
 
-chart="charts/$addon"
-release="kubenice-$addon"
-version="$(yq .version "$chart/Chart.yaml")"
-read -ra versions <<<"$(yq '.versions | join(" ")' "$chart/values.yaml")" # newest first
-topology="" component="$addon" backup="" param="" param_value=""
-# shellcheck source=/dev/null
-source "test/$addon.sh"
-
 # KubeBlocks deletes a job with its log as soon as it is done. A second link to the file keeps the log.
 docker exec "k3d-$cluster-server-0" sh -c \
   'mkdir /var/log/kept; while sleep 0.5; do cp -rl /var/log/pods/lab_* /var/log/kept/ 2>/dev/null; done' &
+
+# Queries come from a pod of their own, which is there whatever happens to a database.
+kubectl -n lab run client --image="$client_image" --restart=Never --command -- sleep infinity >/dev/null
 
 echo "== the chart before $version"
 old_version="$(hack/published.sh "$release" | awk -v v="$version" '$1 < v' | tail -n 1)"
@@ -231,22 +272,27 @@ fi
 installed() { wait_for 60 Available kubectl get componentdefinitions "$release-$1" -o 'jsonpath={.status.phase}'; }
 helm install "$release" "$work/old/$release" --namespace kb-system >/dev/null
 installed "$old_version"
+kubectl -n lab wait --for=condition=Ready pod/client --timeout=180s >/dev/null
 wait_for 120 Ready kubectl get backuprepos lab -o 'jsonpath={.status.phase}'
-create old "$(yq '.versions[1] // .versions[0]' "$work/old/$release/values.yaml")"
-put old
-set_param old param
-back_up old old-1
-echo "  ok: a database runs on chart $old_version"
+if [[ " $parts " == *" single "* ]]; then
+  create old "$(yq '.versions[1] // .versions[0]' "$work/old/$release/values.yaml")"
+  put old
+  set_param old param
+  back_up old old-1
+  echo "  ok: a database runs on chart $old_version"
+  before="$(instance old)"
+fi
 
 echo "== chart $version"
-before="$(instance old)"
 helm upgrade "$release" "$chart" --namespace kb-system >/dev/null
 installed "$version"
-# KubeBlocks goes through all databases again when it starts, as after a reboot of its node.
-kubectl -n kb-system rollout restart deployment kubeblocks >/dev/null
-kubectl -n kb-system rollout status deployment kubeblocks --timeout=120s >/dev/null
-sleep 30 # to take over from the operator before, and to act on the change if it would
-expect "the update leaves a running database alone" "$(instance old)" "$before"
+if [[ " $parts " == *" single "* ]]; then
+  # KubeBlocks goes through all databases again when it starts, as after a reboot of its node.
+  kubectl -n kb-system rollout restart deployment kubeblocks >/dev/null
+  kubectl -n kb-system rollout status deployment kubeblocks --timeout=120s >/dev/null
+  sleep 30 # to take over from the operator before, and to act on the change if it would
+  expect "the update leaves a running database alone" "$(instance old)" "$before"
+fi
 
 # updated goes on with the database of the older chart.
 updated() {
@@ -334,8 +380,138 @@ upgrades() {
   echo "  ok: a scheduled backup runs"
 }
 
+# rewound restores a database of one node to a point in time.
+rewound() {
+  create p "${versions[0]}"
+  keep_logs p
+  put p
+  to_the_second p p-copy
+}
+
+# primaries DATABASE prints the nodes that KubeBlocks sends the applications to; there must be exactly one.
+primaries() { kubectl -n lab get pods -l "app.kubernetes.io/instance=$1,kubeblocks.io/role=primary" -o 'jsonpath={.items[*].metadata.name}'; }
+primary_is_not() { local now; now="$(primaries "$1")"; [[ -n "$now" && "$now" != *" "* && "$now" != "$2" ]] && echo yes; }
+nodes() { kubectl -n lab get pods -l "app.kubernetes.io/instance=$1,apps.kubeblocks.io/component-name=$component" -o json |
+  jq -r '.items[] | select(any(.status.conditions[]?; .type == "Ready" and .status == "True")) | .metadata.name' | sort | xargs; }
+# everywhere DATABASE prints the value as each of its nodes has it.
+everywhere() { local node; for node in $(nodes "$1"); do get "$1" "$node.$1-$component-headless"; done | xargs; }
+times() { local all=""; for ((i = 0; i < $2; i++)); do all+=" $1"; done; echo "${all# }"; }
+
+# writes DATABASE writes numbers until it is stopped, and notes those that the database confirmed.
+writes() {
+  local n=0
+  while :; do
+    n=$((n + 1))
+    if write "$1" "$n" >/dev/null 2>&1; then echo "$n $(date +%s)" >>"$work/$1.confirmed"; fi
+    sleep 0.3
+  done
+}
+# through SECONDS WHAT COMMAND... runs the command while the numbers are written, and tells how long they stopped.
+through() {
+  local limit="$1" what="$2" database="$3" start longest
+  shift 3
+  start="$(date +%s)"
+  "$@"
+  sleep 3
+  longest="$(awk -v start="$start" '$2 >= start { if ($2 - last > max && last) max = $2 - last } { last = $2 } END { print max + 0 }' "$work/$database.confirmed")"
+  if ((longest > limit)); then echo "$what: no write for $longest s, want $limit at most" >&2; return 1; fi
+  echo "  ok: $what; writes stopped for $longest s at most"
+}
+# kept DATABASE prints the confirmed numbers that the database doesn't have.
+kept() { comm -23 <(cut -d ' ' -f 1 "$work/$1.confirmed" | sort) <(written "$1" | sort) | xargs; }
+
+switched() { operate ha "$1" "$(on_component switchover Switchover "$2")"; wait_for 60 yes primary_is_not ha "$3"; }
+crashed() { kubectl -n lab delete pod "$1" --grace-period=0 --force >/dev/null 2>&1; wait_for 90 yes primary_is_not ha "$1"; }
+has_nodes() { wait_for 420 "$2" eval "nodes $1 | wc -w | xargs"; }
+
+# nodes_fail goes on with a database of several nodes when nodes go.
+nodes_fail() {
+  local first second all="$cluster_replicas" more=$((cluster_replicas + cluster_change))
+  create ha "${versions[0]}" "{\"replicas\": $all, \"tls\": true, \"issuer\": {\"name\": \"KubeBlocks\"}}"
+  put ha
+  expect "all $all nodes have the data" "$(everywhere ha)" "$(times 42 "$all")"
+  first="$(primaries ha)"
+  expect "one of them is the primary" "$(wc -w <<<"$first" | xargs)" 1
+  tls ha
+  writes ha &
+  local writer=$!
+  sleep 3
+
+  second="$(nodes ha | tr ' ' '\n' | grep -vx "$first" | tail -n 1)"
+  through 10 "a switchover" ha switched to "{\"instanceName\": \"$first\", \"candidateName\": \"$second\"}" "$first"
+  expect "the candidate is the primary" "$(primaries ha)" "$second"
+  through 10 "a switchover to any node" ha switched any "{\"instanceName\": \"$second\"}" "$second"
+
+  first="$(primaries ha)"
+  through 40 "the loss of the primary" ha crashed "$first"
+  has_nodes ha "$all"
+  back ha
+  echo "  ok: the lost node is back"
+
+  through 10 "$cluster_change more nodes" ha operate ha out "$(on_component horizontalScaling HorizontalScaling "{\"scaleOut\": {\"replicaChanges\": $cluster_change}}")"
+  has_nodes ha "$more"
+  expect "all $more nodes have the data" "$(everywhere ha)" "$(times 42 "$more")"
+  through 20 "$cluster_change nodes less" ha operate ha in "$(on_component horizontalScaling HorizontalScaling "{\"scaleIn\": {\"replicaChanges\": $cluster_change}}")"
+  has_nodes ha "$all"
+  through 20 "a restart of all nodes, one by one" ha operate ha restart "$(on_component restart Restart '{}')"
+  through 20 "a changed $param" ha set_param ha param
+  expect "$param is changed" "$(param_now ha)" "$param_value"
+
+  kubectl -n lab delete pods -l "app.kubernetes.io/instance=ha,apps.kubeblocks.io/component-name=$component" --grace-period=0 --force >/dev/null 2>&1
+  has_nodes ha "$all"
+  back ha
+  echo "  ok: it comes back by itself after all nodes were lost at once"
+  operate ha stop '{"type": "Stop"}'
+  wait_for 90 Stopped status clusters.apps.kubeblocks.io ha
+  operate ha start '{"type": "Start"}'
+  has_nodes ha "$all"
+  expect "all nodes have the data after a stop" "$(everywhere ha)" "$(times 42 "$all")"
+
+  sleep 3
+  kill "$writer"
+  wait "$writer" 2>/dev/null || true
+  expect "none of the $(wc -l <"$work/ha.confirmed" | xargs) confirmed writes is lost" "$(kept ha)" ""
+}
+
+# nodes_rewound restores a database of several nodes to a point in time, with a new primary after the backup.
+nodes_rewound() {
+  local first
+  create hp "${versions[0]}" "{\"replicas\": $cluster_replicas}"
+  keep_logs hp
+  put hp
+  first="$(primaries hp)"
+  kubectl -n lab delete pod "$first" >/dev/null
+  wait_for 90 yes primary_is_not hp "$first"
+  back hp
+  to_the_second hp hp-copy
+  has_nodes hp-copy "$cluster_replicas"
+  expect "all nodes of the copy have the data" "$(everywhere hp-copy)" "$(times 42 "$cluster_replicas")"
+}
+
+# nodes_upgraded takes a database of several nodes from the oldest version to the newest, one step at a time.
+nodes_upgraded() {
+  local last=$((${#versions[@]} - 1)) step
+  create hu "${versions[last]}" "{\"replicas\": $cluster_replicas}"
+  put hu
+  writes hu &
+  local writer=$!
+  sleep 3
+  for ((step = last - 1; step >= 0; step--)); do
+    through 30 "an upgrade to ${versions[step]}, one node after another" hu upgrade hu "${versions[step]}"
+    has_nodes hu "$cluster_replicas"
+    expect "it runs ${versions[step]}" "$(version_of hu) $(everywhere hu)" "${versions[step]} $(times 42 "$cluster_replicas")"
+    back_up hu "hu-$step"
+    echo "  ok: ${versions[step]} is backed up"
+  done
+  kill "$writer"
+  wait "$writer" 2>/dev/null || true
+  expect "none of the $(wc -l <"$work/hu.confirmed" | xargs) confirmed writes is lost" "$(kept hu)" ""
+}
+
 # At the same time, to save time.
-tracks=(updated operations early upgrades)
+tracks=()
+[[ " $parts " != *" single "* ]] || tracks+=(updated operations early upgrades ${log_backup:+rewound})
+[[ " $parts " != *" cluster "* || -z "$cluster_topology" ]] || tracks+=(nodes_fail nodes_upgraded ${log_backup:+nodes_rewound})
 pids=()
 for track in "${tracks[@]}"; do
   "$track" >"$work/$track.log" 2>&1 &
