@@ -66,8 +66,8 @@ running() { wait_for 420 Running status clusters.apps.kubeblocks.io "$1"; }
 # calls it Running some seconds before the server takes connections.
 back() { running "$1" && wait_for 60 42 get "$1"; }
 
-# create DATABASE VERSION creates a database small enough for the one node.
-create() {
+# declare_database DATABASE VERSION asks for a database small enough for the one node.
+declare_database() {
   kubectl apply -f - >/dev/null <<YAML
 apiVersion: apps.kubeblocks.io/v1
 kind: Cluster
@@ -87,8 +87,8 @@ spec:
         - name: data
           spec: {storageClassName: expandable, accessModes: [ReadWriteOnce], resources: {requests: {storage: 1Gi}}}
 YAML
-  running "$1"
 }
+create() { declare_database "$@" && running "$1"; }
 
 # operate DATABASE NAME SPEC runs an OpsRequest and waits for the database. SPEC is the JSON of the spec
 # without the name of the database.
@@ -294,22 +294,25 @@ operations() {
   back a
   echo "  ok: data survives the loss of the pod"
 
-  # A change of memory also changes the configuration, so KubeBlocks may stop a pod that it has just started.
-  local server
-  server="$(pod a '{.spec.containers[0].name}')"
-  kubectl -n lab delete pod "a-$component-0" >/dev/null
-  node timeout 60 sh -c "until crictl ps -q --name '^$server\$' --label io.kubernetes.pod.name=a-$component-0 | grep -q .; do :; done"
-  kubectl -n lab delete pod "a-$component-0" --timeout=90s >/dev/null ||
-    { echo "a pod that is told to stop while its server starts doesn't stop" >&2; return 1; }
-  back a
-  echo "  ok: it stops even while it starts"
-
   operate a expose "$(on_component expose Expose '{"switch": "Enable", "services": [{"name": "nodeport", "serviceType": "NodePort"}]}')"
   local node port
   node="$(kubectl get nodes -o 'jsonpath={.items[0].status.addresses[?(@.type=="InternalIP")].address}')"
   port="$(kubectl -n lab get services -l app.kubernetes.io/instance=a -o json | jq -r '[.items[].spec | select(.type == "NodePort") | .ports[0].nodePort][0]')"
   wait_for 30 42 get a "$node" "$port"
   echo "  ok: it answers on a node port"
+}
+
+# early stops a database while it is being created. A start script that is process 1 loses the signal, and the pod
+# hangs until its grace period is over. KubeBlocks does this to a running database too: a change of memory also
+# changes the configuration, so it may stop a pod that it has just started.
+early() {
+  declare_database d "${versions[0]}"
+  node timeout 180 sh -c "until crictl ps -q --label io.kubernetes.pod.name=d-$component-0 | grep -q .; do sleep 0.2; done"
+  kubectl -n lab delete pod "d-$component-0" --timeout=90s >/dev/null ||
+    { echo "a pod that is told to stop while its server starts doesn't stop" >&2; return 1; }
+  running d
+  put d
+  expect "a database that was stopped while it was created works" "$(get d)" 42
 }
 
 # upgrades takes a database from the oldest version to the newest, one step at a time.
@@ -332,7 +335,7 @@ upgrades() {
 }
 
 # At the same time, to save time.
-tracks=(updated operations upgrades)
+tracks=(updated operations early upgrades)
 pids=()
 for track in "${tracks[@]}"; do
   "$track" >"$work/$track.log" 2>&1 &
