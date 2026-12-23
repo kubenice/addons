@@ -61,6 +61,10 @@ wait_for() {
 status() { kubectl -n lab get "$1" "$2" -o 'jsonpath={.status.phase}'; }
 running() { wait_for 420 Running status clusters.apps.kubeblocks.io "$1"; }
 
+# back DATABASE waits until a database with data runs again and answers. After a restart in place, KubeBlocks
+# calls it Running some seconds before the server takes connections.
+back() { running "$1" && wait_for 60 42 get "$1"; }
+
 # create DATABASE VERSION creates a database small enough for the one node.
 create() {
   kubectl apply -f - >/dev/null <<YAML
@@ -91,7 +95,7 @@ operate() {
   jq -n --arg database "$1" --arg name "$1-$2" --argjson spec "$3" '{apiVersion: "operations.kubeblocks.io/v1alpha1", kind: "OpsRequest",
     metadata: {name: $name, namespace: "lab"}, spec: ({clusterName: $database} + $spec)}' | kubectl apply -f - >/dev/null
   wait_for 420 Succeed status opsrequests "$1-$2"
-  [[ "$3" == *'"Stop"'* ]] || running "$1"
+  [[ "$3" == *'"Stop"'* ]] || back "$1"
 }
 # on_component FIELD TYPE JSON prints the spec of an operation on the one component.
 on_component() { jq -nc --arg field "$1" --arg type "$2" --arg c "$component" --argjson more "$3" '{type: $type, ($field): [{componentName: $c} + $more]}'; }
@@ -278,14 +282,15 @@ operations() {
   expect "data and $param survive a stop" "$(get a) $(param_now a)" "42 $param_value"
   kubectl -n lab delete pod "a-$component-0" --grace-period=0 --force >/dev/null 2>&1
   wait_for 60 Updating status clusters.apps.kubeblocks.io a || true # it may be back already
-  running a
-  expect "data survives the loss of the pod" "$(get a)" 42
+  back a
+  echo "  ok: data survives the loss of the pod"
 
   operate a expose "$(on_component expose Expose '{"switch": "Enable", "services": [{"name": "nodeport", "serviceType": "NodePort"}]}')"
   local node port
   node="$(kubectl get nodes -o 'jsonpath={.items[0].status.addresses[?(@.type=="InternalIP")].address}')"
   port="$(kubectl -n lab get services -l app.kubernetes.io/instance=a -o json | jq -r '[.items[].spec | select(.type == "NodePort") | .ports[0].nodePort][0]')"
-  expect "it answers on a node port" "$(get a "$node" "$port")" 42
+  wait_for 30 42 get a "$node" "$port"
+  echo "  ok: it answers on a node port"
 }
 
 # upgrades takes a database from the oldest version to the newest, one step at a time.
