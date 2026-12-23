@@ -38,3 +38,24 @@ spec:
           sectionName: mysqld
       reRenderResourceTypes:
         - vscale
+---
+apiVersion: parameters.kubeblocks.io/v1alpha1
+kind: ParamConfigRenderer
+metadata:
+  name: kubenice-mariadb-galera-pcr-{{ .Chart.Version }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  # KubeBlocks looks this up by exact name, not as a pattern.
+  componentDef: kubenice-mariadb-galera-{{ .Chart.Version }}
+  parametersDefs:
+    - kubenice-mariadb-pd-{{ .Chart.Version }}
+  configs:
+    - name: my.cnf
+      templateName: config
+      fileFormatConfig:
+        format: ini
+        iniConfig:
+          sectionName: mysqld
+      reRenderResourceTypes:
+        - vscale

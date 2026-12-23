@@ -7,7 +7,7 @@ client_cnf="$(umask 077; mktemp)"
 # KubeBlocks' progress container waits for the info file, or for the .exit file of a failure.
 on_exit() {
   code=$?
-  rm -f "$client_cnf"
+  rm -rf "$client_cnf" "${info:-}"
   if [ "$code" -ne 0 ]; then
     echo "backup failed with exit code $code" >&2
     touch "$DP_BACKUP_INFO_FILE.exit"
@@ -30,9 +30,13 @@ if [[ "$server" != "$IMAGE_TAG"-* ]]; then
   exit 1
 fi
 
-mariadb-backup --defaults-extra-file="$client_cnf" --backup --stream=mbstream --skip-ssl \
+info="$(mktemp -d)"
+mariadb-backup --defaults-extra-file="$client_cnf" --backup --stream=mbstream --skip-ssl --extra-lsndir="$info" \
   --host="$DP_DB_HOST" --port="$DP_DB_PORT" --datadir="$DATA_DIR" |
   datasafed push -z zstd-fastest - "/$DP_BACKUP_NAME.mbstream.zst"
+
+# The last transaction in the backup. A restore to a point in time replays the ones after it.
+sed -n "s/^binlog_pos = .*GTID of the last change '\(.*\)'.*/\1/p" "$info"/*_info | datasafed push - /gtid
 
 total_size="$(datasafed stat / | awk '/TotalSize/ { print $2 }')"
 echo "{\"totalSize\":\"$total_size\"}" >"$DP_BACKUP_INFO_FILE"

@@ -11,3 +11,7 @@ spec:
       components:
         - name: mariadb
           compDef: ^kubenice-mariadb-\d
+    - name: galera
+      components:
+        - name: mariadb
+          compDef: ^kubenice-mariadb-galera-\d

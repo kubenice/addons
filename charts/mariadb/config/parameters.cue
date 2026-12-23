@@ -1,5 +1,8 @@
 // Accepted by MariaDB 10.11, 11.4 and 11.8 alike.
 #MariaDBParameter: {
+	// Seconds the binary logs stay on the volume, 0 for ever; a restore to a point in time uses copies of them.
+	binlog_expire_logs_seconds?: int & >=0 & <=8553600 | *86400
+
 	// Default collation of new databases.
 	collation_server?: string & ("utf8mb4_general_ci" | "utf8mb4_unicode_ci" | "utf8mb4_unicode_520_ci" | "utf8mb4_bin") | *"utf8mb4_general_ci"
 

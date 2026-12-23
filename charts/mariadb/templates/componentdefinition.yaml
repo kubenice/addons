@@ -1,18 +1,64 @@
+{{- range $galera := list false true }}
+{{- with $ }}
+---
 apiVersion: apps.kubeblocks.io/v1
 kind: ComponentDefinition
 metadata:
-  name: kubenice-mariadb-{{ .Chart.Version }}
+  name: kubenice-mariadb-{{ if $galera }}galera-{{ end }}{{ .Chart.Version }}
   annotations:
     kubeblocks.io/crd-api-version: apps.kubeblocks.io/v1
     helm.sh/resource-policy: keep
 spec:
   provider: kubenice
-  description: MariaDB server, single instance.
+  description: MariaDB server, {{ if $galera }}node of a Galera cluster{{ else }}single instance{{ end }}.
   serviceKind: mariadb
   serviceVersion: {{ first .Values.versions | quote }}
+  {{- if $galera }}
+  replicasLimit:
+    minReplicas: 3
+    maxReplicas: 9
+  # At the same time, because the first start needs all nodes. Updates go one by one, the primary last.
+  podManagementPolicy: Parallel
+  updateStrategy: Serial
+  roles:
+    - name: primary
+      updatePriority: 2
+      participatesInQuorum: true
+    - name: secondary
+      updatePriority: 1
+      participatesInQuorum: true
+  lifecycleActions:
+    # They run in KubeBlocks' own container of the pod. ComponentVersion gives it the server's image.
+    roleProbe:
+      periodSeconds: 2
+      timeoutSeconds: 10
+      exec:
+        image: {{ .Values.image }}:{{ first .Values.versions }}
+        command:
+          - bash
+          - -c
+          - |
+{{ .Files.Get "scripts/galera-role.sh" | indent 12 }}
+    switchover:
+      timeoutSeconds: 30
+      exec:
+        image: {{ .Values.image }}:{{ first .Values.versions }}
+        command:
+          - bash
+          - -c
+          - |
+{{ .Files.Get "scripts/galera-switchover.sh" | indent 12 }}
+  scripts:
+    - name: scripts
+      template: kubenice-mariadb-scripts-{{ .Chart.Version }}
+      namespace: {{ .Release.Namespace }}
+      volumeName: scripts
+      defaultMode: 0555
+  {{- else }}
   replicasLimit:
     minReplicas: 1
     maxReplicas: 1
+  {{- end }}
   systemAccounts:
     - name: root
       initAccount: true
@@ -28,8 +74,32 @@ spec:
           name: root
           optional: false
           password: Required
+    - name: TLS_ENABLED
+      valueFrom:
+        tlsVarRef:
+          enabled: Optional
+    {{- if $galera }}
+    - name: CLUSTER
+      valueFrom:
+        clusterVarRef:
+          clusterUID: Required
+    - name: NODES
+      valueFrom:
+        componentVarRef:
+          podFQDNs: Required
+    {{- end }}
+  tls:
+    volumeName: tls
+    mountPath: /tls
+    defaultMode: 0440
+    caFile: ca.crt
+    certFile: tls.crt
+    keyFile: tls.key
   services:
     - name: default
+      {{- if $galera }}
+      roleSelector: primary
+      {{- end }}
       spec:
         ports:
           - name: mysql
@@ -40,7 +110,7 @@ spec:
       needSnapshot: true
   configs:
     - name: config
-      template: kubenice-mariadb-config-{{ .Chart.Version }}
+      template: kubenice-mariadb-{{ if $galera }}galera-{{ end }}config-{{ .Chart.Version }}
       namespace: {{ .Release.Namespace }}
       volumeName: config
       externalManaged: true
@@ -63,6 +133,9 @@ spec:
       # Stays first: backup jobs take their port and environment from the first container.
       - name: mariadb
         imagePullPolicy: IfNotPresent
+        {{- if $galera }}
+        command: ["bash", "/scripts/galera-start.sh"]
+        {{- end }}
         env:
           # The entrypoint first dumps the system tables, under 1 MB, to the data directory.
           - name: MARIADB_AUTO_UPGRADE
@@ -70,14 +143,69 @@ spec:
           # Lets the probes in over the socket without a password; the account has no privileges.
           - name: MARIADB_MYSQL_LOCALHOST_USER
             value: "1"
+          {{- if $galera }}
+          # A node that sends its data to another one makes a backup of itself with this account.
+          - name: MARIADB_MYSQL_LOCALHOST_GRANTS
+            value: RELOAD, PROCESS, LOCK TABLES, BINLOG MONITOR, REPLICA MONITOR
+          {{- end }}
         ports:
           - name: mysql
             containerPort: 3306
+          {{- if $galera }}
+          - name: galera
+            containerPort: 4567
+          - name: ist
+            containerPort: 4568
+          - name: sst
+            containerPort: 4444
+          - name: state
+            containerPort: 4569
+          {{- end }}
         volumeMounts:
           - name: data
             mountPath: /var/lib/mysql
           - name: config
             mountPath: /etc/mysql/conf.d
+          {{- if $galera }}
+          - name: scripts
+            mountPath: /scripts
+          {{- end }}
+        # The entrypoint is process 1 until it starts the server, and Linux drops a SIGTERM that process 1 doesn't
+        # handle. The pod would then hang for the whole grace period, so the signal waits for the server.
+        lifecycle:
+          preStop:
+            exec:
+              command:
+                - bash
+                - -c
+                - |
+                  while grep -q docker-entrypoint /proc/1/cmdline; do sleep 0.2; done
+                  [[ "$(</proc/1/comm)" == mariadbd ]] || exit 0
+                  for _ in {1..60}; do
+                    mariadb-admin --protocol=socket --skip-ssl --connect-timeout=2 ping && break
+                    sleep 0.5
+                  done
+        {{- if $galera }}
+        # Up to twelve hours: a new node first copies all data from another one.
+        startupProbe:
+          exec:
+            command: ["bash", "-c", "[[ $(bash /scripts/galera-state.sh) == primary ]]"]
+          periodSeconds: 5
+          timeoutSeconds: 5
+          failureThreshold: 8640
+        readinessProbe:
+          exec:
+            command: ["bash", "-c", "[[ $(bash /scripts/galera-state.sh) == primary ]]"]
+          periodSeconds: 5
+          timeoutSeconds: 5
+        # A node that lost the others takes no queries. After a minute it starts again, and looks for them.
+        livenessProbe:
+          exec:
+            command: ["bash", "-c", "[[ $(bash /scripts/galera-state.sh) != alone ]] && mariadb-admin --protocol=socket --skip-ssl ping"]
+          periodSeconds: 10
+          timeoutSeconds: 10
+          failureThreshold: 6
+        {{- else }}
         # Passes only once the server listens on TCP, which the entrypoint's temporary server does not.
         # Up to an hour: a restart in the middle of the first start would leave a half-made data directory.
         startupProbe:
@@ -98,6 +226,7 @@ spec:
           periodSeconds: 10
           timeoutSeconds: 10
           failureThreshold: 6
+        {{- end }}
       - name: exporter
         imagePullPolicy: IfNotPresent
         args: ["--mysqld.address=127.0.0.1:3306", "--mysqld.username=root"]
@@ -107,3 +236,5 @@ spec:
         ports:
           - name: http-metrics
             containerPort: 9104
+{{- end }}
+{{- end }}

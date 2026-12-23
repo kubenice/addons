@@ -31,11 +31,12 @@ jobs:
   e2e:
     needs: check
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         addon: ${{ fromJSON(needs.check.outputs.addons) }}
+        part: [single, cluster]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -46,9 +47,10 @@ jobs:
           curl -fsSL -o bin/k3d https://github.com/k3d-io/k3d/releases/download/v5.9.0/k3d-linux-amd64
           echo "06d8f25bc3a971c4eb29e0ff08429b180402db0f4dec838c9eac427e296800a0  bin/k3d" | sha256sum --check
           chmod +x bin/k3d
-      - run: test/e2e.sh "$ADDON"
+      - run: test/e2e.sh "$ADDON" "$PART"
         env:
           ADDON: ${{ matrix.addon }}
+          PART: ${{ matrix.part }}
 
   publish:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
