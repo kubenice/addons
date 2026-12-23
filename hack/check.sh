@@ -15,6 +15,26 @@ fail() { echo "  $addon: $*" >&2; failed=1; }
 
 render() { helm template x "$1" --namespace kb-system | yq -o=json -I=0 'select(. != null)' | jq -s 'sort_by(.kind, .metadata.name)'; }
 
+# images prints the images a chart runs: those of its releases, and those of its backup and restore jobs with
+# every value that the backup methods give to the variable in the tag.
+images() {
+  jq -r '. as $all
+    | [(.[] | select(.kind == "ComponentVersion") | .spec.releases[].images[]),
+       (.[] | select(.kind == "ActionSet") | .metadata.name as $set | .. | .image? // empty | strings | . as $image
+         | [$all[] | select(.kind == "BackupPolicyTemplate") | .spec.backupMethods[] | select(.actionSetName == $set)
+             | .env[]? | "$(\(.name))" as $variable | select($image | contains($variable))
+             | (.value // .valueFrom.versionMapping[].mappedValue) as $value | $image | split($variable) | join($value)]
+         | if length > 0 then .[] else $image end)]
+    | unique[]'
+}
+
+# promises prints what running databases look up in the objects that all chart versions share.
+promises() {
+  jq -r '.[] | (select(.kind == "ComponentVersion") | .spec.releases[] | "version \(.serviceVersion)"),
+    (select(.kind == "ClusterDefinition") | .spec.topologies[] | .name as $topology | "topology \($topology)",
+      ((.components[]?, .shardings[]?) | "component \(.name) of topology \($topology)"))' | sort -u
+}
+
 if [[ $# -eq 0 ]]; then cd charts; set -- *; cd ..; fi
 for addon in "$@"; do
   echo "== $addon"
@@ -24,16 +44,14 @@ for addon in "$@"; do
   objects="$work/$addon.json"
   helm lint --strict --quiet "$chart" || fail "helm lint"
   render "$chart" >"$objects"
+  images <"$objects" >"$work/images"
 
   [[ "$name" == "kubenice-$addon" ]] || fail "the chart is called $name, want kubenice-$addon"
   # KubeBlocks sorts the definitions of an engine as text and takes the last one.
   [[ "$version" =~ ^[0-9]\.[0-9]\.[0-9]$ ]] || fail "chart version $version: every part must be one digit"
 
-  while IFS= read -r problem; do fail "$problem"; done < <(jq -r --arg name "$name" --arg version "$version" --arg sources "$sources" '
-    def images: [.. | .image? // empty | strings] | unique;
-    ([.[] | select(.kind == "ComponentVersion") | .spec.releases[].images[]]) as $served
-    | ([.[] | select(.kind == "BackupPolicyTemplate") | .. | .mappedValue? // empty]) as $tags
-    | ([.[] | select(.kind == "BackupPolicyTemplate") | .. | .serviceVersions? // empty | .[]]) as $mapped
+  jq -r --arg name "$name" --arg version "$version" --arg sources "$sources" --rawfile images "$work/images" '
+    ([.[] | select(.kind == "BackupPolicyTemplate") | .. | .serviceVersions? // empty | .[]]) as $mapped
     | ([.[] | select(.kind == "ComponentDefinition") | .metadata.name]) as $definitions
     | (.[]
       | (.kind + " " + .metadata.name) as $id
@@ -47,17 +65,15 @@ for addon in "$@"; do
         (select($versioned) | .spec | (.compDefs[]?, .componentDef?) | strings
           | select(. as $def | $definitions | index($def) | not) | "\($id): is for \(.), want the name of a ComponentDefinition in this chart, or it also changes databases of other chart versions"),
         (select(.kind == "ComponentVersion" and ($mapped | length > 0)) | .spec.releases[].serviceVersion
-          | select(. as $v | $mapped | index($v) | not) | "\($id): no backup method maps \(.), so its backups fail"),
-        (select(.kind == "ActionSet") | images[] as $image | $tags[] as $tag
-          | ($image | gsub("\\$\\(IMAGE_TAG\\)"; $tag)) as $job
-          | select($served | index($job) | not) | "\($id): a job runs \($job), which no release has")),
-      ($served | unique[]
+          | select(. as $v | $mapped | index($v) | not) | "\($id): no backup method maps \(.), so its backups never finish")),
+      ($images | split("\n")[] | select(. != "")
         | (select(test($sources) | not) | "\(.): not from an allowed registry"),
           (select(test("@")) | "\(.): KubeBlocks 1.0 never counts a pod as running when its image has a digest"),
           (select(test(":v?[0-9]+\\.[0-9]+\\.[0-9]+") | not) | "\(.): the tag is not a full version"))
-  ' "$objects")
+  ' "$objects" >"$work/problems"
+  while IFS= read -r problem; do fail "$problem"; done <"$work/problems"
 
-  for image in $(jq -r '[.[] | select(.kind == "ComponentVersion") | .spec.releases[].images[]] | unique[]' "$objects"); do
+  for image in $(<"$work/images"); do
     manifest=""
     # AWS answers 429 to more than a few requests in a row.
     for wait in 3 10 20 0; do
@@ -73,9 +89,10 @@ for addon in "$@"; do
   last="$(hack/published.sh "$name" | tail -n 1)"
   if [[ -n "$last" ]]; then
     helm pull "oci://ghcr.io/kubenice/charts/$name" --version "$last" --untar --untardir "$work/$addon-last" >/dev/null 2>&1
-    for gone in $(yq '.versions[]' "$work/$addon-last/$name/values.yaml"); do
-      [[ " $(yq '.versions | join(" ")' "$chart/values.yaml") " == *" $gone "* ]] || fail "version $gone is in $last but not here, which breaks the databases that run it"
-    done
+    render "$work/$addon-last/$name" | promises >"$work/before"
+    promises <"$objects" >"$work/now"
+    comm -23 "$work/before" "$work/now" >"$work/gone"
+    while IFS= read -r gone; do fail "$gone is in $last but not here, which breaks the databases that use it"; done <"$work/gone"
   fi
   case "$(hack/published.sh "$name" "$version")" in
     404) echo "  $version is not published yet" ;;

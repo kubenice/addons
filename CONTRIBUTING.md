@@ -24,7 +24,7 @@ An addon is ready for [KubeNice](https://github.com/kubenice/kubenice) when CI h
 
 | What people do in KubeNice | What makes it work |
 | --- | --- |
-| Pick an engine, a topology and a version | A ClusterDefinition named `kubenice-<engine>`, and a ComponentVersion with one release per version |
+| Pick an engine, a topology and a version | A ClusterDefinition and a ComponentVersion named `kubenice-<engine>`, a ComponentDefinition named `kubenice-<engine>-<chart version>`, and the engine's versions under `versions` in `values.yaml`, newest first |
 | Connect, inside the cluster or through a node port | A service named `default`, and a system account with `initAccount: true` |
 | Give the database more memory | A configuration computed from the memory limit, and `reRenderResourceTypes: [vscale]` in the ParamConfigRenderer |
 | Give it more storage | A volume named `data` |
@@ -59,11 +59,11 @@ The shared checks run one instance. If the engine has replicas, use `check` to s
 
 Use the image that the project publishes itself. Take Docker's official images from `public.ecr.aws/docker/library`. A new registry has to be added to `sources` in `hack/check.sh`, and the pull request should say who publishes there.
 
-Write the full version in the tag, such as `11.8.10`, and leave out the digest. KubeBlocks 1.0 compares the image in the pod's spec with the one the node reports, which never has the digest, so the database would stay in `Creating`. The image has to exist for amd64 and arm64.
+Write the full version in the tag, such as `11.8.10`, and leave out the digest. KubeBlocks 1.0 compares the image in the pod's spec with the one the node reports, which never has the digest, so the database would stay in `Creating`. The image has to exist for amd64 and arm64. All this goes for the images of backup and restore jobs too.
 
 ## Change a chart that people already use
 
-KubeBlocks keeps reading the chart's objects while a database runs, so a careless change can break it. `hack/check.sh` refuses the mistakes below.
+KubeBlocks keeps reading the chart's objects while a database runs, so a careless change can break it. `hack/check.sh` refuses a chart that breaks these rules.
 
 - Raise the chart version for every change. Each part of the version is one digit, because KubeBlocks sorts the definitions as text.
 - Put the chart version at the end of every object's name, and keep the object with `helm.sh/resource-policy: keep`. ClusterDefinition and ComponentVersion are the exceptions: all chart versions share them.

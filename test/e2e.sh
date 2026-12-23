@@ -223,7 +223,7 @@ installed() { wait_for 60 Available kubectl get componentdefinitions "$release-$
 helm install "$release" "$work/old/$release" --namespace kb-system >/dev/null
 installed "$old_version"
 wait_for 120 Ready kubectl get backuprepos lab -o 'jsonpath={.status.phase}'
-create old "${versions[1]:-${versions[0]}}"
+create old "$(yq '.versions[1] // .versions[0]' "$work/old/$release/values.yaml")"
 put old
 set_param old param
 back_up old old-1
@@ -330,7 +330,8 @@ done
 echo "== logs"
 node() { docker exec -i "k3d-$cluster-server-0" "$@"; }
 expect "the logs of backup and restore jobs were kept" "$(node sh -c 'ls /var/log/kept' | grep -cE '^lab_(dp-backup|restore)' | sed 's/^[1-9].*/some/')" some
-for secret in $(kubectl -n lab get secrets -o name | grep -- -account-); do
+secrets="$(kubectl -n lab get secrets -o name | grep -- -account-)" || { echo "no database has a password to look for" >&2; exit 1; }
+for secret in $secrets; do
   expect "no log holds the password in $secret" \
     "$(kubectl -n lab get "$secret" -o 'jsonpath={.data.password}' | base64 -d | node grep -rlF -f - /var/log/kept || true)" ""
 done
