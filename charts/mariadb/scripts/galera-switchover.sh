@@ -6,6 +6,7 @@ sql() {
   MYSQL_PWD="$MARIADB_ROOT_PASSWORD" mariadb --host=127.0.0.1 --user=root --skip-ssl --connect-timeout=3 \
     --batch --skip-column-names -e "$1"
 }
+# shellcheck disable=SC2016 # expanded by the other bash
 state() { timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/4569" && cat <&3' sh "$1.${KB_SWITCHOVER_CURRENT_FQDN#*.}" 2>/dev/null || true; }
 
 candidates="${KB_SWITCHOVER_CANDIDATE_NAME:-$(sql "SELECT node_name FROM mysql.wsrep_cluster_members

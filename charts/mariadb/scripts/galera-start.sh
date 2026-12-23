@@ -34,6 +34,7 @@ echo "on disk: $mine"
 # Tells the other nodes, for as long as the container runs.
 while :; do socat TCP-LISTEN:4569,reuseaddr,fork "EXEC:bash $scripts/galera-state.sh" || sleep 1; done 2>/dev/null &
 
+# shellcheck disable=SC2016 # expanded by the other bash
 ask() { timeout 5 bash -c 'exec 3<>"/dev/tcp/$1/4569" && cat <&3' sh "$1" 2>/dev/null || true; }
 
 # newer A B tells whether position A goes before position B; both end with the number of the node.
@@ -71,7 +72,7 @@ while :; do
 done
 
 args=(
-  "--wsrep-cluster-name=$CLUSTER"
+  "--wsrep-cluster-name=${CLUSTER//-/}" # longer than 32 characters, nodes don't understand each other
   "--wsrep-cluster-address=gcomm://$NODES"
   "--wsrep-node-name=$me"
   "--wsrep-node-address=$(hostname -i | awk '{ print $1 }')"
